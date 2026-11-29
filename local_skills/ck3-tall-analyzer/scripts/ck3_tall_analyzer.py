@@ -750,7 +750,9 @@ def load_holy_sites(game_dir: Path):
 TALL_ARCHETYPE_TRADITIONS = {
     "tradition_agrarian": "村庄+1槽,农业税+15%",
     "tradition_intensive_farming": "村庄+1槽",
-    "tradition_saharan_traders": "绿洲村庄+1槽",
+    "tradition_saharan_traders": "绿洲村庄+1槽,市场首府解锁车队驿站(+50规模)",
+    "tradition_caravaneers": "市场首府解锁车队驿站(+50规模,商业税+25%)",
+    "tradition_silk_road_traders": "市场首府解锁车队驿站(+50规模,商业税+25%)",
     "tradition_monastic_communities": "宗教社区+1槽,宗教税+10%",
     "tradition_civic_religion": "⚠️非商共宗教流避坑(锁宗教区,宗教税-25%);行会加槽,民政税+10%",
     "tradition_warrior_monks": "神殿+1~4军事,宗教/神殿学校+军事勇武",

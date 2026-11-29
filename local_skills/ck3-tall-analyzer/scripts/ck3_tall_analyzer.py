@@ -746,6 +746,43 @@ def load_holy_sites(game_dir: Path):
     return county_hs
 
 
+# Notable district-slot / tax-archetype cultural traditions (surfaced cleanly under --cultures without altering market scoring)
+TALL_ARCHETYPE_TRADITIONS = {
+    "tradition_agrarian": "村庄+1槽,农业税+15%",
+    "tradition_intensive_farming": "村庄+1槽",
+    "tradition_saharan_traders": "绿洲村庄+1槽",
+    "tradition_monastic_communities": "宗教社区+1槽,宗教税+10%",
+    "tradition_civic_religion": "⚠️非商共宗教流避坑(锁宗教区,宗教税-25%);行会加槽,民政税+10%",
+    "tradition_warrior_monks": "神殿+1~4军事,宗教/神殿学校+军事勇武",
+    "tradition_tgp_warrior_monks": "神殿+1~4军事(日本僧兵)",
+    "tradition_sacred_mountains": "山地/沙漠山地宗教双区+1槽",
+    "tradition_sacred_groves": "森林/针叶林/丛林宗教双区+1槽",
+    "tradition_tgp_hydraulic_builders": "湿地/梯田丘陵宗教双区+1槽",
+}
+
+VOTIVE_PARAM_TO_GOOD = {
+    "votive_incense_demand": "trade_good_incense",
+    "votive_gold_demand": "trade_good_gold",
+    "votive_silver_demand": "trade_good_silver",
+    "votive_gems_demand": "trade_good_gems",
+    "votive_ceramics_demand": "trade_good_ceramics",
+    "votive_lacquerware_demand": "trade_good_lacquerware",
+    "votive_amber_demand": "trade_good_amber",
+    "votive_copper_demand": "trade_good_copper",
+    "votive_ivory_demand": "trade_good_ivory",
+    "votive_spices_demand": "trade_good_spices",
+    "votive_medicaments_demand": "trade_good_medicaments",
+}
+
+HOUSING_PARAM_TO_GOOD = {
+    "housing_olive_oil_demand": "trade_good_oil",
+    "housing_tea_demand": "trade_good_tea",
+    "housing_fruit_demand": "trade_good_fruit",
+    "housing_honey_demand": "trade_good_honey",
+    "housing_cheese_demand": "trade_good_cheese",
+}
+
+
 def load_culture_trade_info(game_dir: Path, loc: dict):
     trad_mods = {}
     for p in (game_dir / "common" / "culture" / "traditions").glob("*.txt"):
@@ -755,15 +792,40 @@ def load_culture_trade_info(game_dir: Path, loc: dict):
             if tmods:
                 trad_mods[m.group(1)] = [f"{k}={v}" for k, v in tmods]
 
+    # Parse heritage-level votive & housing comfort demands (each heritage has 1 votive good for church_treasury)
+    heritage_demands = {}
+    hp = game_dir / "common" / "culture" / "pillars" / "00_heritage.txt"
+    if hp.exists():
+        htxt = hp.read_text(encoding="utf-8-sig", errors="ignore")
+        for m in re.finditer(r"^(heritage_[a-z0-9_]+)\s*=\s*\{(.*?)^\}", htxt, re.M | re.S):
+            hname, hbody = m.group(1), m.group(2)
+            votive = [VOTIVE_PARAM_TO_GOOD[k] for k in VOTIVE_PARAM_TO_GOOD if re.search(rf"\b{k}\s*=\s*yes", hbody)]
+            housing = [HOUSING_PARAM_TO_GOOD[k] for k in HOUSING_PARAM_TO_GOOD if re.search(rf"\b{k}\s*=\s*yes", hbody)]
+            heritage_demands[hname] = {"votive": votive, "housing": housing}
+
     cult_info = {}
     for p in (game_dir / "common" / "culture" / "cultures").glob("*.txt"):
         txt = p.read_text(encoding="utf-8-sig", errors="ignore")
         for m in re.finditer(r"^([a-z0-9_]+)\s*=\s*\{(.*?)^\}", txt, re.M | re.S):
             cname, body = m.group(1), m.group(2)
             trads = re.findall(r"tradition_[a-z0-9_]+", body)
-            if trads:
-                t_hits = {T(tr + "_name", loc, T(tr, loc)): trad_mods[tr] for tr in trads if tr in trad_mods}
-                cult_info[cname] = {"zh": T(cname, loc), "trade_traditions": t_hits}
+            hm = re.search(r"\bheritage\s*=\s*(heritage_[a-z0-9_]+)", body)
+            hkey = hm.group(1) if hm else None
+            hd = heritage_demands.get(hkey, {"votive": [], "housing": []})
+            t_hits = {T(tr + "_name", loc, T(tr, loc)): trad_mods[tr] for tr in trads if tr in trad_mods}
+            arch_hits = {T(tr + "_name", loc, T(tr, loc)): TALL_ARCHETYPE_TRADITIONS[tr] for tr in trads if tr in TALL_ARCHETYPE_TRADITIONS}
+            if trads or hkey:
+                cult_info[cname] = {
+                    "zh": T(cname, loc),
+                    "heritage": hkey,
+                    "heritage_zh": T(hkey + "_name", loc, T(hkey, loc)) if hkey else "",
+                    "votive_goods": hd["votive"],
+                    "votive_goods_zh": [T(g, loc) for g in hd["votive"]],
+                    "housing_goods": hd["housing"],
+                    "housing_goods_zh": [T(g, loc) for g in hd["housing"]],
+                    "trade_traditions": t_hits,
+                    "tall_traditions": arch_hits,
+                }
     return cult_info
 
 
@@ -1513,6 +1575,7 @@ def run_analysis(game_dir: Path, selected_duchies, start_date, port_mode="all", 
             "special_slot_count": sum(len(c["special_slots"]) for c in duchy_counties_data),
             "regional_modifier_count": sum(len(c["regional_modifiers"]) for c in duchy_counties_data),
             "holy_site_count": sum(len(c["holy_sites"]) for c in duchy_counties_data),
+            "temple_barony_count": sum(c["holdings"].get("church_holding", 0) for c in duchy_counties_data),
             "disaster_counties": sum(1 for c in duchy_counties_data if c["disasters"]),
             "market_opt": market_opt,
             "neighbor_supply_for_missing_basic": neighbor_supply,
@@ -1647,6 +1710,18 @@ def main():
         for cid, ci in cultures_summary.items():
             if ci["trade_traditions"]:
                 print(f"  {ci['zh']}({cid}): {ci['trade_traditions']}")
+        print("\n=== Local Cultures Heritage Demands & Tall/District Traditions ===")
+        for cid, ci in cultures_summary.items():
+            parts = []
+            if ci.get("votive_goods_zh"):
+                parts.append(f"圣髑小堂供品:{','.join(ci['votive_goods_zh'])}")
+            if ci.get("housing_goods_zh"):
+                parts.append(f"住宅舒适品:{','.join(ci['housing_goods_zh'])}")
+            if ci.get("tall_traditions"):
+                tstr = "; ".join(f"{k}({v})" for k, v in ci["tall_traditions"].items())
+                parts.append(f"区划/流派传统:{tstr}")
+            if parts:
+                print(f"  {ci['zh']}({cid})[{ci.get('heritage_zh', '')}]: {' | '.join(parts)}")
 
 
 if __name__ == "__main__":

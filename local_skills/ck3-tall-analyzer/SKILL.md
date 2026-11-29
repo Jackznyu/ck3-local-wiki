@@ -23,15 +23,20 @@ python "f:\Work\ck3-local-wiki\local_skills\ck3-tall-analyzer\scripts\ck3_tall_a
 python "f:\Work\ck3-local-wiki\local_skills\ck3-tall-analyzer\scripts\ck3_tall_analyzer.py" k_hungary --date 867 --details --cultures
 
 # 3. 大型王国/帝国（>10 公国）两段式省上下文查询：先跑总览筛 T1/T2，再仅对选中的 2~4 个公国跑 --details
-python "f:\Work\ck3-local-wiki\local_skills\ck3-tall-analyzer\scripts\ck3_tall_analyzer.py" e_italia --date 1066
+python "f:\Work\ck3-local-wiki\local_skills\ck3-tall-analyzer\scripts\ck3_tall_analyzer.py" e_italy --date 1066
 python "f:\Work\ck3-local-wiki\local_skills\ck3-tall-analyzer\scripts\ck3_tall_analyzer.py" d_sicily d_lombardia --date 1066 --include-neighbors --details --cultures
 
 # 4. 特化流派隔离开关（不传 --mode 则 100% 为常规封建视角）
 python "f:\Work\ck3-local-wiki\local_skills\ck3-tall-analyzer\scripts\ck3_tall_analyzer.py" d_sicily d_venice --date 1066 --mode republic --details --cultures
 python "f:\Work\ck3-local-wiki\local_skills\ck3-tall-analyzer\scripts\ck3_tall_analyzer.py" k_hungary --date 867 --mode baron --details
+
+# 5. 全图/大区反查找地块（--all 扫全图，或换 e_*/--region 扫大区；先 --top N 筛榜，再对前 2~3 名跑 --details）
+python "f:\Work\ck3-local-wiki\local_skills\ck3-tall-analyzer\scripts\ck3_tall_analyzer.py" --all --date 1066 --sort mines --top 10
+python "f:\Work\ck3-local-wiki\local_skills\ck3-tall-analyzer\scripts\ck3_tall_analyzer.py" --all --date 1066 --mode baron --sort baron --top 10
+python "f:\Work\ck3-local-wiki\local_skills\ck3-tall-analyzer\scripts\ck3_tall_analyzer.py" --all --date 1066 --mode republic --sort republic --top 10
 ```
 
-关键参数：`--date 867|1066|1178|YYYY.M.D`、`--mode feudal|republic|baron`、`--ports all|sea-only`、`--include-neighbors`、`--region <id>`、`--details`、`--cultures`、`--json-out <path>`。
+关键参数：`--all`、`--sort feudal|republic|baron|mines|religious`、`--top N`、`--date 867|1066|1178|YYYY.M.D`、`--mode feudal|republic|baron`、`--ports all|sea-only`、`--include-neighbors`、`--region <id>`、`--details`、`--cultures`、`--json-out <path>`。
 
 ### 按需参考路由（仅对应场景读取，避免冗余上下文）
 | 触发场景 | 需读取的精简参考文件（位于本 Skill 目录 `references/`） |

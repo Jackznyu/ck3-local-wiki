@@ -17,7 +17,7 @@ import json
 import re
 import sys
 from pathlib import Path
-from PIL import Image
+from PIL import Image, ImageChops
 
 DEFAULT_GAME_DIR = Path(r"C:\Program Files (x86)\Steam\steamapps\common\Crusader Kings III\game")
 
@@ -478,96 +478,103 @@ def load_map_metadata(game_dir: Path):
 
 
 def compute_adjacencies_for_provinces(game_dir: Path, target_pids, rgb_to_pid, pid_to_rgb):
-    """Exact 1:1 pixel adjacency scan on provinces.png using spatial clustering of bounding boxes."""
+    """Exact 1:1 pixel adjacency scan on provinces.png using lossless C-level border masks."""
     img = Image.open(game_dir / "map_data" / "provinces.png").convert("RGB")
     w, h = img.size
     target_rgbs = {pid_to_rgb[p] for p in target_pids if p in pid_to_rgb}
     if not target_rgbs:
         return collections.defaultdict(set)
 
-    # Pass 1: Coarse scan (step 8) to locate each province
-    pts_by_pid = collections.defaultdict(list)
-    pix = img.load()
-    for y in range(0, h, 8):
-        for x in range(0, w, 8):
-            c = pix[x, y]
-            if c in target_rgbs:
-                pts_by_pid[rgb_to_pid[c]].append((x, y))
+    # For full-map / empire-scale queries, scan the full image directly (skipping coarse Pass 1 + box merging)
+    if len(target_rgbs) >= 800:
+        boxes = [(0, 0, w, h)]
+    else:
+        # Pass 1: Coarse scan (step 8) to locate each province
+        pts_by_pid = collections.defaultdict(list)
+        pix = img.load()
+        for y in range(0, h, 8):
+            for x in range(0, w, 8):
+                c = pix[x, y]
+                if c in target_rgbs:
+                    pts_by_pid[rgb_to_pid[c]].append((x, y))
 
-    # Build per-province padded boxes and merge overlapping/nearby boxes so distant regions stay fast
-    boxes = []
-    pad = 80
-    for pid, pts in pts_by_pid.items():
-        xs = [p[0] for p in pts]
-        ys = [p[1] for p in pts]
-        boxes.append([max(0, min(xs) - pad), max(0, min(ys) - pad), min(w, max(xs) + pad), min(h, max(ys) + pad)])
+        # Build per-province padded boxes and merge overlapping/nearby boxes so distant regions stay fast
+        boxes = []
+        pad = 80
+        for pid, pts in pts_by_pid.items():
+            xs = [p[0] for p in pts]
+            ys = [p[1] for p in pts]
+            boxes.append([max(0, min(xs) - pad), max(0, min(ys) - pad), min(w, max(xs) + pad), min(h, max(ys) + pad)])
 
-    # Merge boxes that overlap or are within 160px
-    merged = True
-    while merged:
-        merged = False
-        new_boxes = []
-        used = [False] * len(boxes)
-        for i in range(len(boxes)):
-            if used[i]:
-                continue
-            bx = list(boxes[i])
-            used[i] = True
-            for j in range(i + 1, len(boxes)):
-                if used[j]:
+        # Merge boxes that overlap or are within 160px
+        merged = True
+        while merged:
+            merged = False
+            new_boxes = []
+            used = [False] * len(boxes)
+            for i in range(len(boxes)):
+                if used[i]:
                     continue
-                b2 = boxes[j]
-                if not (bx[2] + 160 < b2[0] or b2[2] + 160 < bx[0] or bx[3] + 160 < b2[1] or b2[3] + 160 < bx[1]):
-                    bx[0] = min(bx[0], b2[0])
-                    bx[1] = min(bx[1], b2[1])
-                    bx[2] = max(bx[2], b2[2])
-                    bx[3] = max(bx[3], b2[3])
-                    used[j] = True
-                    merged = True
-            new_boxes.append(bx)
-        boxes = new_boxes
+                bx = list(boxes[i])
+                used[i] = True
+                for j in range(i + 1, len(boxes)):
+                    if used[j]:
+                        continue
+                    b2 = boxes[j]
+                    if not (bx[2] + 160 < b2[0] or b2[2] + 160 < bx[0] or bx[3] + 160 < b2[1] or b2[3] + 160 < bx[1]):
+                        bx[0] = min(bx[0], b2[0])
+                        bx[1] = min(bx[1], b2[1])
+                        bx[2] = max(bx[2], b2[2])
+                        bx[3] = max(bx[3], b2[3])
+                        used[j] = True
+                        merged = True
+                new_boxes.append(bx)
+            boxes = new_boxes
 
-    target_ints = {(r << 16) | (g << 8) | b: rgb_to_pid[(r, g, b)] for (r, g, b) in target_rgbs}
-    all_rgb_ints = {(r << 16) | (g << 8) | b: pid for (r, g, b), pid in rgb_to_pid.items()}
-    adj = collections.defaultdict(set)
+    target_b = {bytes(rgb): rgb_to_pid[rgb] for rgb in target_rgbs}
+    all_b = {bytes(rgb): pid for rgb, pid in rgb_to_pid.items()}
+    pairs = set()
+    nonzero_re = re.compile(rb"[^\x00]+")
 
     for (x0, y0, x1, y1) in boxes:
-        crop = img.crop((x0, y0, x1, y1))
+        crop = img if (x0 == 0 and y0 == 0 and x1 == w and y1 == h) else img.crop((x0, y0, x1, y1))
         cw, ch = crop.size
         raw = crop.tobytes()
-        row_stride = cw * 3
-        prev_row = None
-        for y in range(ch):
-            base = y * row_stride
-            row_bytes = raw[base : base + row_stride]
-            cur_row = [
-                (row_bytes[i] << 16) | (row_bytes[i + 1] << 8) | row_bytes[i + 2]
-                for i in range(0, row_stride, 3)
-            ]
-            for x in range(cw - 1):
-                a, b = cur_row[x], cur_row[x + 1]
-                if a != b:
-                    if a in target_ints:
-                        nb = all_rgb_ints.get(b)
-                        if nb is not None:
-                            adj[target_ints[a]].add(nb)
-                    if b in target_ints:
-                        na = all_rgb_ints.get(a)
-                        if na is not None:
-                            adj[target_ints[b]].add(na)
-            if prev_row is not None:
-                for x in range(cw):
-                    a, b = prev_row[x], cur_row[x]
-                    if a != b:
-                        if a in target_ints:
-                            nb = all_rgb_ints.get(b)
-                            if nb is not None:
-                                adj[target_ints[a]].add(nb)
-                        if b in target_ints:
-                            na = all_rgb_ints.get(a)
-                            if na is not None:
-                                adj[target_ints[b]].add(na)
-            prev_row = cur_row
+
+        # Horizontal borders: lossless max(|dr|, |dg|, |db|) in C via PIL.ImageChops
+        if cw > 1:
+            hd = ImageChops.difference(crop.crop((0, 0, cw - 1, ch)), crop.crop((1, 0, cw, ch)))
+            r, g, b = hd.split()
+            hm = ImageChops.lighter(ImageChops.lighter(r, g), b).tobytes()
+            cwm1 = cw - 1
+            for m in nonzero_re.finditer(hm):
+                for pos in range(m.start(), m.end()):
+                    idx = ((pos // cwm1) * cw + (pos % cwm1)) * 3
+                    pairs.add((raw[idx : idx + 3], raw[idx + 3 : idx + 6]))
+
+        # Vertical borders: lossless max(|dr|, |dg|, |db|) in C via PIL.ImageChops
+        if ch > 1:
+            vd = ImageChops.difference(crop.crop((0, 0, cw, ch - 1)), crop.crop((0, 1, cw, ch)))
+            r, g, b = vd.split()
+            vm = ImageChops.lighter(ImageChops.lighter(r, g), b).tobytes()
+            step_y = cw * 3
+            for m in nonzero_re.finditer(vm):
+                for pos in range(m.start(), m.end()):
+                    idx = pos * 3
+                    pairs.add((raw[idx : idx + 3], raw[idx + step_y : idx + step_y + 3]))
+
+    adj = collections.defaultdict(set)
+    for ca, cb in pairs:
+        ta = target_b.get(ca)
+        if ta is not None:
+            nb = all_b.get(cb)
+            if nb is not None:
+                adj[ta].add(nb)
+        tb = target_b.get(cb)
+        if tb is not None:
+            na = all_b.get(ca)
+            if na is not None:
+                adj[tb].add(na)
 
     with open(game_dir / "map_data" / "adjacencies.csv", encoding="utf-8-sig", errors="ignore") as f:
         for ln in f:
@@ -1327,7 +1334,112 @@ def resolve_target_duchies(targets, regions, empires, kingdoms, duchies, countie
     return selected
 
 
-def run_analysis(game_dir: Path, selected_duchies, start_date, port_mode="all", include_neighbors=False, mode="feudal"):
+MINE_PRECIOUS_GOODS = {"trade_good_gold", "trade_good_silver", "trade_good_gems", "trade_good_jade"}
+MINE_ALL_GOODS = MINE_PRECIOUS_GOODS | {"trade_good_iron", "trade_good_copper", "trade_good_salt", "trade_good_alum"}
+VOTIVE_GOODS = {
+    "trade_good_gold", "trade_good_silver", "trade_good_gems", "trade_good_jade",
+    "trade_good_incense", "trade_good_wine", "trade_good_silk", "trade_good_beeswax",
+    "trade_good_myrrh",
+}
+
+
+def score_duchy_for_sort(r, sort_by, cult_info):
+    mo = r["market_opt"]
+    if sort_by == "mines":
+        special_mines = len(r.get("special_mine_slots", []))
+        precious_counties = sum(1 for c in r["counties"] if set(c["potential_goods"]) & MINE_PRECIOUS_GOODS)
+        mine_counties = r.get("mine_counties_count", 0)
+        food_ok = 1 if "缺" not in mo["food_status"] else 0
+        return (
+            special_mines,
+            precious_counties,
+            mine_counties,
+            food_ok,
+            r["total_baronies"],
+            mo["best_low_margin_count"],
+            mo["best_basic_count"],
+        )
+    if sort_by == "baron":
+        bp = r["baron_profile"]
+        giant_sub_cities = sum(c["max_sub_cities"] for c in r["counties"] if c["max_sub_cities"] >= 3)
+        food_ok = 1 if (bp["cereal_counties"] > 0 and bp["meat_counties"] > 0) else 0
+        lux_ok = 1 if bp["local_lux_cons_goods_zh"] else 0
+        comfort_ok = 1 if bp["comfort_counties"] > 0 else 0
+        score = (
+            giant_sub_cities
+            + bp["total_max_sub_cities"] * 0.4
+            + bp["siphon_cities_per_domain"] * 3.0
+            + food_ok * 2.5
+            + lux_ok * 1.5
+            + comfort_ok * 1.0
+            - r["disaster_counties"] * 0.5
+        )
+        return (round(score, 4), bp["siphon_cities_per_domain"], bp["total_max_sub_cities"])
+    if sort_by == "republic":
+        rp = r["republic_profile"]
+        has_port = 1 if r["port_ok_with_move"] > 0 else 0
+        food_ok = 1 if rp["food_self_sufficient"] else 0
+        score = (
+            has_port * 25.0
+            + r["entrepot_count"] * 12.0
+            + min(r["total_baronies"], 35) * 1.2
+            + food_ok * 6.0
+            + rp["top12_clean_import_deficit_count"] * 1.0
+            + len(rp["cheap_builders_present_zh"]) * 1.0
+            + (2.0 if r["coastal_capitals"] > 0 else 0.0)
+            - len(rp["raw_high_cannibalize_zh"]) * 1.2
+            - r["disaster_counties"] * 1.5
+        )
+        return (round(score, 4), r["entrepot_count"], r["total_baronies"])
+    if sort_by == "religious":
+        has_gold = 1 if any("trade_good_gold" in c["potential_goods"] for c in r["counties"]) else 0
+        votive_cnt = len({g for c in r["counties"] for g in c["potential_goods"] if g in VOTIVE_GOODS})
+        food_ok = 1 if "缺" not in mo["food_status"] else 0
+        # Slight penalty if local culture has tradition_civic_religion (-25% religious tax & locks religious community district)
+        civic_pen = 0.0
+        local_cults = {c["culture"] for c in r["counties"] if c.get("culture")}
+        if local_cults and all(
+            any("世俗宗教" in k or "civic_religion" in k for k in cult_info.get(cid, {}).get("tall_traditions", {}))
+            for cid in local_cults
+        ):
+            civic_pen = 2.5
+        score = (
+            r["holy_site_count"] * 10.0
+            + r["total_baronies"] * 0.9
+            + r["temple_barony_count"] * 1.5
+            + has_gold * 4.0
+            + votive_cnt * 1.5
+            + food_ok * 4.0
+            + mo["best_low_margin_count"] * 1.5
+            + min(r["special_slot_count"], 4) * 1.5
+            - r["disaster_counties"] * 1.0
+            - civic_pen
+        )
+        return (round(score, 4), r["holy_site_count"], r["total_baronies"])
+    # Default: "feudal"
+    food_pts = 10.0 if mo["food_status"].startswith("主区双全") else (7.0 if "缺" not in mo["food_status"] else 0.0)
+    low_eff = mo["best_low_margin_count"] + 0.5 * len(mo["village_covered_low_margin"])
+    size_pts = min(r["total_baronies"], 30) * 0.65 + min(r["core_avg_baronies"], 6.0) * 2.5
+    port_pts = min(r["port_ok_with_move"], 5) * 1.5 + min(r["port_ok_capitals"], 5) * 0.8
+    bonus_pts = (
+        r["entrepot_count"] * 4.0
+        + min(r["special_slot_count"], 4) * 2.5
+        + min(r["regional_modifier_count"], 3) * 2.0
+    )
+    score = (
+        food_pts
+        + low_eff * 3.5
+        + mo["best_basic_count"] * 1.6
+        + mo["best_all_count"] * 0.45
+        + size_pts
+        + port_pts
+        + bonus_pts
+        - r["disaster_counties"] * 1.5
+    )
+    return (round(score, 4), mo["best_low_margin_count"], mo["best_basic_count"], r["total_baronies"])
+
+
+def run_analysis(game_dir: Path, selected_duchies, start_date, port_mode="all", include_neighbors=False, mode="feudal", sort_by=None):
     loc = load_localization(game_dir)
     empires, kingdoms, duchies, counties, baronies, prov_to_barony = load_landed_titles(game_dir)
     prov_terrain, default_land, terrains, winter_bias = load_province_terrain_and_types(game_dir)
@@ -1621,6 +1733,14 @@ def run_analysis(game_dir: Path, selected_duchies, start_date, port_mode="all", 
             )
             core_avg_baronies = round((total_baronies - rep_candidate["barony_count"]) / (len(duchy_counties_data) - 1), 2)
 
+        special_mine_slots = [
+            f"{s['slot_zh']}@{s['barony_zh']}"
+            for c in duchy_counties_data
+            for s in c["special_slots"]
+            if "mine" in s["slot"].lower()
+        ]
+        mine_counties_count = sum(1 for c in duchy_counties_data if set(c["potential_goods"]) & MINE_ALL_GOODS)
+
         duchy_entry = {
             "duchy_id": d_id,
             "duchy_zh": T(d_id, loc),
@@ -1639,6 +1759,8 @@ def run_analysis(game_dir: Path, selected_duchies, start_date, port_mode="all", 
             "port_ok_with_move": sum(1 for c in duchy_counties_data if c["any_barony_port_ok"]),
             "entrepot_count": sum(1 for c in duchy_counties_data if c["entrepot"]),
             "special_slot_count": sum(len(c["special_slots"]) for c in duchy_counties_data),
+            "special_mine_slots": special_mine_slots,
+            "mine_counties_count": mine_counties_count,
             "regional_modifier_count": sum(len(c["regional_modifiers"]) for c in duchy_counties_data),
             "holy_site_count": sum(len(c["holy_sites"]) for c in duchy_counties_data),
             "temple_barony_count": sum(c["holdings"].get("church_holding", 0) for c in duchy_counties_data),
@@ -1649,7 +1771,7 @@ def run_analysis(game_dir: Path, selected_duchies, start_date, port_mode="all", 
             "counties": duchy_counties_data,
         }
 
-        if mode == "republic":
+        if mode == "republic" or sort_by == "republic":
             top_tier_goods = sorted([g for g, pr in good_price.items() if pr >= 0.090], key=lambda g: (-good_price[g], g))
             local_raw_goods = set()
             for c in duchy_counties_data:
@@ -1688,7 +1810,7 @@ def run_analysis(game_dir: Path, selected_duchies, start_date, port_mode="all", 
                 "proc_high_cannibalize_zh": [f"{T(g, loc)}({good_price[g]:.3f})" for g in proc_cannibalize],
             }
 
-        if mode == "baron":
+        if mode == "baron" or sort_by == "baron":
             # Small-capital Manor (Lord's Chamber V: +75% baron_tax_contribution_mult, eats 25 luxury_consumption)
             # siphoning urbanized sub-barony city_holdings (40% base tax -> 70%~100% cap)
             total_sub_cities_cap = sum(c["max_sub_cities"] for c in duchy_counties_data)
@@ -1735,6 +1857,9 @@ def run_analysis(game_dir: Path, selected_duchies, start_date, port_mode="all", 
 
         results.append(duchy_entry)
 
+    if sort_by:
+        results.sort(key=lambda r: score_duchy_for_sort(r, sort_by, cult_info), reverse=True)
+
     cultures_summary = {c: cult_info[c] for c in sorted(seen_cultures) if c in cult_info}
     return results, cultures_summary
 
@@ -1742,10 +1867,13 @@ def run_analysis(game_dir: Path, selected_duchies, start_date, port_mode="all", 
 def main():
     parser = argparse.ArgumentParser(description="CK3 1.21+ Tall-Play Territory & Duchy Market Analyzer")
     parser.add_argument("targets", nargs="*", help="Title IDs (e_*/k_*/d_*/c_*) or Chinese/English names (e.g. k_hungary 西西里)")
+    parser.add_argument("--all", action="store_true", help="Scan all de jure duchies on the map (combine with --sort and --top)")
     parser.add_argument("--region", action="append", default=[], help="Geographical region ID from map_data/geographical_regions")
     parser.add_argument("--search", help="Search title IDs by Chinese/English keyword and exit")
     parser.add_argument("--date", default="1066", help="Start date: 867, 1066, 1178, or YYYY.M.D (default: 1066)")
     parser.add_argument("--mode", choices=["feudal", "republic", "baron"], default="feudal", help="Analysis perspective: feudal (default), republic (merchant demand/arbitrage), or baron (small-capital Lord's Chamber siphoning urbanized city barons)")
+    parser.add_argument("--sort", choices=["feudal", "republic", "baron", "mines", "religious"], default=None, help="Sort duchies by archetype fitness: feudal, republic, baron, mines, or religious")
+    parser.add_argument("--top", type=int, default=None, help="Show only the top N duchies after sorting (or first N duchies)")
     parser.add_argument("--ports", choices=["all", "sea-only"], default="all", help="Port rule: all (sea+navigable river) or sea-only")
     parser.add_argument("--include-neighbors", action="store_true", help="Also include 1-hop neighboring duchies")
     parser.add_argument("--benchmark", action="store_true", help="Include d_sicily as S-tier benchmark reference")
@@ -1785,28 +1913,46 @@ def main():
                     print(h)
         return
 
-    raw_regions, resolve_region_duchies = load_geographical_regions(game_dir, duchies, counties, baronies, prov_to_barony)
-    targets = list(args.targets)
-    if args.benchmark and "d_sicily" not in targets:
-        targets.insert(0, "d_sicily")
+    if args.all:
+        selected_duchies = [d for d in duchies if duchies[d]["counties"]]
+    else:
+        raw_regions, resolve_region_duchies = load_geographical_regions(game_dir, duchies, counties, baronies, prov_to_barony)
+        targets = list(args.targets)
+        if args.benchmark and "d_sicily" not in targets:
+            targets.insert(0, "d_sicily")
 
-    selected_duchies = resolve_target_duchies(targets, args.region, empires, kingdoms, duchies, counties, raw_regions, resolve_region_duchies, loc)
+        selected_duchies = resolve_target_duchies(targets, args.region, empires, kingdoms, duchies, counties, raw_regions, resolve_region_duchies, loc)
     if not selected_duchies:
-        print("No valid duchies resolved. Use --search <keyword> or pass title IDs like k_hungary d_sicily.", file=sys.stderr)
+        print("No valid duchies resolved. Use --search <keyword>, --all, or pass title IDs like k_hungary d_sicily.", file=sys.stderr)
         sys.exit(1)
 
     start_date = parse_date_arg(args.date)
     results, cultures_summary = run_analysis(
-        game_dir, selected_duchies, start_date, port_mode=args.ports, include_neighbors=args.include_neighbors, mode=args.mode
+        game_dir,
+        selected_duchies,
+        start_date,
+        port_mode=args.ports,
+        include_neighbors=args.include_neighbors and not args.all,
+        mode=args.mode,
+        sort_by=args.sort,
     )
+
+    total_scanned = len(results)
+    if args.top is not None and args.top > 0:
+        results = results[: args.top]
+        kept_cultures = {c["culture"] for r in results for c in r["counties"] if c.get("culture")}
+        cultures_summary = {cid: ci for cid, ci in cultures_summary.items() if cid in kept_cultures}
 
     if args.json_out:
         out_p = Path(args.json_out)
         out_p.parent.mkdir(parents=True, exist_ok=True)
-        out_p.write_text(json.dumps({"date": args.date, "mode": args.mode, "port_mode": args.ports, "duchies": results, "cultures": cultures_summary}, ensure_ascii=False, indent=2), encoding="utf-8")
+        out_p.write_text(json.dumps({"date": args.date, "mode": args.mode, "sort": args.sort, "port_mode": args.ports, "duchies": results, "cultures": cultures_summary}, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    sort_hdr = f" | Sort={args.sort}" if args.sort else ""
+    top_hdr = f"/{total_scanned}" if (args.top is not None and args.top > 0 and len(results) < total_scanned) else ""
 
     if args.mode == "republic":
-        print(f"=== CK3 1.21 Merchant Republic Siting Summary | Date={args.date} | Ports={args.ports} | Duchies={len(results)} ===")
+        print(f"=== CK3 1.21 Merchant Republic Siting Summary | Date={args.date} | Ports={args.ports} | Duchies={len(results)}{top_hdr}{sort_hdr} ===")
         for r in results:
             mo = r["market_opt"]
             rp = r["republic_profile"]
@@ -1821,7 +1967,7 @@ def main():
                 f"本地高价内耗风险:原{len(rp['raw_high_cannibalize_zh'])}/加{len(rp['proc_high_cannibalize_zh'])}"
             )
     elif args.mode == "baron":
-        print(f"=== CK3 1.21 Baron-Siphon (小吸大·家主厅) Siting Summary | Date={args.date} | Duchies={len(results)} ===")
+        print(f"=== CK3 1.21 Baron-Siphon (小吸大·家主厅) Siting Summary | Date={args.date} | Duchies={len(results)}{top_hdr}{sort_hdr} ===")
         for r in results:
             bp = r["baron_profile"]
             lux_s = f"本地产{bp['local_lux_cons_goods_zh']}" if bp["local_lux_cons_goods_zh"] else "⚠️须外贸进香料/糖"
@@ -1833,10 +1979,22 @@ def main():
                 f"家主厅奢侈消费品:需{bp['chamber_lux_need_lv5']}({lux_s}) | 舒适品潜力县:{bp['comfort_counties']}/{r['county_count']}"
             )
     else:
-        print(f"=== CK3 1.21 Tall-Play Summary | Date={args.date} | Ports={args.ports} | Duchies={len(results)} ===")
+        print(f"=== CK3 1.21 Tall-Play Summary | Date={args.date} | Ports={args.ports} | Duchies={len(results)}{top_hdr}{sort_hdr} ===")
         for r in results:
             mo = r["market_opt"]
             v_note = f"+村补{mo['village_covered_low_margin_zh']}" if mo["village_covered_low_margin_zh"] else ""
+            sort_tag = ""
+            if args.sort == "mines":
+                m_slots = r.get("special_mine_slots", [])
+                sort_tag = f" | ★特殊矿({len(m_slots)}):{m_slots} | 产矿伯:{r.get('mine_counties_count', 0)}/{r['county_count']}"
+            elif args.sort == "religious":
+                sort_tag = f" | 寺男:{r['temple_barony_count']}"
+            elif args.sort == "baron":
+                bp = r["baron_profile"]
+                sort_tag = f" | 副城上限:{bp['total_max_sub_cities']}(均{bp['siphon_cities_per_domain']}/直辖,3+巨县:{len(bp['giant_counties_3plus_cities'])})"
+            elif args.sort == "republic":
+                rp = r["republic_profile"]
+                sort_tag = f" | 商共高价缺口:{rp['top12_clean_import_deficit_count']}/{rp['top12_total_count']}[{rp['container_tier']}]"
             print(
                 f"{r['duchy_zh']}({r['duchy_id']})[{r['kingdom_zh']}]: "
                 f"{r['county_count']}伯/{r['total_baronies']}男(均{r['avg_baronies']}/去低均{r['core_avg_baronies']},可选共和:{r['suggested_republic_county']}) | "
@@ -1845,7 +2003,7 @@ def main():
                 f"圣地:{r['holy_site_count']} | 洪灾:{r['disaster_counties']} | "
                 f"食50/50:{mo['food_status']} | 可配给基础:{mo['best_basic_count']}/8 | "
                 f"非基础低价死角:{mo['best_low_margin_count']}/4{v_note}(缺{mo['missing_low_margin_cats_zh']}) | "
-                f"非基础高价:{mo['best_high_value_count']}/8 | 总:{mo['best_all_count']}/20"
+                f"非基础高价:{mo['best_high_value_count']}/8 | 总:{mo['best_all_count']}/20{sort_tag}"
             )
 
     if args.details:

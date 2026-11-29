@@ -268,10 +268,10 @@ class ScriptRegistry:
                 continue
             ast = parse_text(text)
             for child in ast.children:
-                if child.key and not child.key.startswith("@"):
+                if child.key:
                     if isinstance(child.value, str):
                         self.script_values[child.key] = child.value
-                    elif child.is_block:
+                    elif child.is_block and not child.key.startswith("@"):
                         v = child.get_str("value")
                         if v:
                             self.script_values[child.key] = v

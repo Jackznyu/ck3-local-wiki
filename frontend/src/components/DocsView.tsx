@@ -1,11 +1,14 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { BookOpen, Check, Copy, FileText, FolderOpen, List, PanelLeftClose, PanelLeftOpen } from 'lucide-react';
+import { BookOpen, Check, Copy, FileText, FolderOpen, List, PanelLeftClose, PanelLeftOpen, PanelRightClose, PanelRightOpen, Trash2 } from 'lucide-react';
 import type { LocalDocItem } from 'virtual:local-docs';
+
+const DELETABLE_CATEGORY = '地区种田分析';
 
 interface DocsViewProps {
   docs: LocalDocItem[];
   query: string;
   onCopy: (text: string, label: string) => void;
+  onDeleteDoc?: (doc: LocalDocItem) => Promise<void>;
 }
 
 interface HeadingTocItem {
@@ -268,10 +271,14 @@ const ALERT_LABELS: Record<'NOTE' | 'TIP' | 'IMPORTANT' | 'WARNING' | 'CAUTION',
   CAUTION: '警告',
 };
 
-export function DocsView({ docs, query, onCopy }: DocsViewProps) {
+export function DocsView({ docs, query, onCopy, onDeleteDoc }: DocsViewProps) {
   const [selectedId, setSelectedId] = useState<string>(docs[0]?.id ?? '');
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
   const [sidebarOpen, setSidebarOpen] = useState<boolean>(true);
+  const [tocOpen, setTocOpen] = useState<boolean>(true);
+  const [tocH2Only, setTocH2Only] = useState<boolean>(false);
+  const [activeHeadingId, setActiveHeadingId] = useState<string>('');
   const readerRef = useRef<HTMLDivElement | null>(null);
 
   const filteredDocs = useMemo(() => {
@@ -320,11 +327,43 @@ export function DocsView({ docs, query, onCopy }: DocsViewProps) {
     return parseMarkdown(activeDoc.content);
   }, [activeDoc]);
 
+  const visibleToc = useMemo(() => {
+    if (!tocH2Only) return parsed.toc;
+    return parsed.toc.filter((h) => h.level === 2);
+  }, [parsed.toc, tocH2Only]);
+
+  const hasSubHeadings = useMemo(() => parsed.toc.some((h) => h.level === 3), [parsed.toc]);
+
+  useEffect(() => {
+    setActiveHeadingId(parsed.toc[0]?.id ?? '');
+  }, [activeDoc?.id, parsed.toc]);
+
+  const scrollToHeading = (id: string) => {
+    setActiveHeadingId(id);
+    document.getElementById(id)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  };
+
   const handleCopyDoc = () => {
     if (!activeDoc) return;
     onCopy(activeDoc.content, `已复制文档《${activeDoc.title}》Markdown 源码`);
     setCopiedId(activeDoc.id);
     window.setTimeout(() => setCopiedId((prev) => (prev === activeDoc.id ? null : prev)), 1800);
+  };
+
+  const handleDeleteDoc = async (doc: LocalDocItem) => {
+    if (!onDeleteDoc || doc.category !== DELETABLE_CATEGORY || deletingId) return;
+    const ok = window.confirm(
+      `确定删除这篇地区种田文档吗？\n\n《${doc.title}》\n文件：docs/${doc.filename}\n\n此操作会直接删除本地 Markdown 文件。`
+    );
+    if (!ok) return;
+    setDeletingId(doc.id);
+    try {
+      await onDeleteDoc(doc);
+    } catch {
+      // Toast already handled by caller
+    } finally {
+      setDeletingId((prev) => (prev === doc.id ? null : prev));
+    }
   };
 
   if (docs.length === 0) {
@@ -374,20 +413,35 @@ export function DocsView({ docs, query, onCopy }: DocsViewProps) {
                   <div className="docs-sidebar-items">
                     {grp.items.map((doc) => {
                       const isActive = activeDoc?.id === doc.id;
+                      const canDelete = Boolean(onDeleteDoc && doc.category === DELETABLE_CATEGORY);
+                      const isDeleting = deletingId === doc.id;
                       const tip = doc.summary
                         ? `${doc.title}\n${doc.summary}\n更新：${doc.updated}`
                         : `${doc.title} (${doc.updated})`;
                       return (
-                        <button
-                          key={doc.id}
-                          type="button"
-                          className={`docs-nav-item ${isActive ? 'active' : ''}`}
-                          onClick={() => setSelectedId(doc.id)}
-                          title={tip}
-                        >
-                          <FileText size={13} className="docs-nav-icon" />
-                          <span className="docs-nav-title">{doc.title}</span>
-                        </button>
+                        <div key={doc.id} className={`docs-nav-row ${isActive ? 'active' : ''}`}>
+                          <button
+                            type="button"
+                            className={`docs-nav-item ${isActive ? 'active' : ''}`}
+                            onClick={() => setSelectedId(doc.id)}
+                            title={tip}
+                          >
+                            <FileText size={13} className="docs-nav-icon" />
+                            <span className="docs-nav-title">{doc.title}</span>
+                          </button>
+                          {canDelete && (
+                            <button
+                              type="button"
+                              className="docs-nav-del-btn"
+                              disabled={isDeleting}
+                              onClick={() => void handleDeleteDoc(doc)}
+                              title={`删除 docs/${doc.filename}`}
+                              aria-label={`删除 ${doc.title}`}
+                            >
+                              <Trash2 size={13} />
+                            </button>
+                          )}
+                        </div>
                       );
                     })}
                   </div>
@@ -413,16 +467,15 @@ export function DocsView({ docs, query, onCopy }: DocsViewProps) {
           </div>
         ) : (
           <div className="docs-reader-shell">
-            {/* Sticky in-doc TOC & actions */}
+            {/* Compact single-row sticky toolbar (never wraps TOC into content) */}
             <div className="docs-toolbar">
-              <div className="docs-toc-strip">
+              <div className="docs-toolbar-meta">
                 {!sidebarOpen && (
                   <button
                     type="button"
                     className="tool-btn"
                     onClick={() => setSidebarOpen(true)}
                     title="展开左侧文档列表"
-                    style={{ marginRight: 4 }}
                   >
                     <PanelLeftOpen size={13} />
                     <span>文档列表 ({filteredDocs.length})</span>
@@ -431,26 +484,39 @@ export function DocsView({ docs, query, onCopy }: DocsViewProps) {
                 <span className="docs-cat-pill">{activeDoc.category}</span>
                 <span className="docs-date">{activeDoc.updated}</span>
                 <span className="docs-toc-sep" />
-                <span className="docs-toc-label">
-                  <List size={13} /> 目录：
+                <span className="docs-toolbar-doc-title" title={activeDoc.title}>
+                  {activeDoc.title}
                 </span>
-                {parsed.toc.map((h) => (
-                  <button
-                    key={h.id}
-                    type="button"
-                    className={`docs-toc-chip ${h.level === 3 ? 'sub' : ''}`}
-                    onClick={() =>
-                      document.getElementById(h.id)?.scrollIntoView({ behavior: 'smooth', block: 'start' })
-                    }
-                  >
-                    {h.text}
-                  </button>
-                ))}
               </div>
-              <button type="button" className="tool-btn" onClick={handleCopyDoc} title="复制完整 Markdown 原文">
-                {copiedId === activeDoc.id ? <Check size={13} /> : <Copy size={13} />}
-                <span>{copiedId === activeDoc.id ? '已复制原文' : '复制 Markdown'}</span>
-              </button>
+              <div className="docs-toolbar-actions">
+                {parsed.toc.length > 0 && (
+                  <button
+                    type="button"
+                    className={`tool-btn ${tocOpen ? 'active' : ''}`}
+                    onClick={() => setTocOpen((v) => !v)}
+                    title={tocOpen ? '收起右侧目录大纲' : '展开右侧目录大纲'}
+                  >
+                    {tocOpen ? <PanelRightClose size={13} /> : <PanelRightOpen size={13} />}
+                    <span>目录 ({parsed.toc.length})</span>
+                  </button>
+                )}
+                <button type="button" className="tool-btn" onClick={handleCopyDoc} title="复制完整 Markdown 原文">
+                  {copiedId === activeDoc.id ? <Check size={13} /> : <Copy size={13} />}
+                  <span>{copiedId === activeDoc.id ? '已复制原文' : '复制 Markdown'}</span>
+                </button>
+                {onDeleteDoc && activeDoc.category === DELETABLE_CATEGORY && (
+                  <button
+                    type="button"
+                    className="tool-btn docs-del-btn"
+                    disabled={deletingId === activeDoc.id}
+                    onClick={() => void handleDeleteDoc(activeDoc)}
+                    title={`删除本地文件 docs/${activeDoc.filename}`}
+                  >
+                    <Trash2 size={13} />
+                    <span>{deletingId === activeDoc.id ? '删除中...' : '删除文档'}</span>
+                  </button>
+                )}
+              </div>
             </div>
 
             {/* Rendered Markdown Article */}
@@ -563,6 +629,51 @@ export function DocsView({ docs, query, onCopy }: DocsViewProps) {
           </div>
         )}
       </div>
+
+      {/* Right independent scrollable TOC outline (never overlays article content) */}
+      {activeDoc && tocOpen && parsed.toc.length > 0 && (
+        <aside className="docs-toc-aside">
+          <div className="docs-sidebar-head">
+            <span className="docs-sidebar-title">
+              <List size={14} color="var(--gold)" />
+              <span>本文目录 ({visibleToc.length})</span>
+            </span>
+            <div className="docs-toc-head-actions">
+              {hasSubHeadings && (
+                <button
+                  type="button"
+                  className={`docs-toc-mode-btn ${tocH2Only ? 'active' : ''}`}
+                  onClick={() => setTocH2Only((v) => !v)}
+                  title="切换仅显示一级章节或显示全部子标题"
+                >
+                  {tocH2Only ? '全部' : '仅大节'}
+                </button>
+              )}
+              <button
+                type="button"
+                className="docs-icon-btn"
+                onClick={() => setTocOpen(false)}
+                title="收起目录"
+              >
+                <PanelRightClose size={14} />
+              </button>
+            </div>
+          </div>
+          <nav className="docs-toc-nav" aria-label="文档目录">
+            {visibleToc.map((h) => (
+              <button
+                key={h.id}
+                type="button"
+                className={`docs-toc-item ${h.level === 3 ? 'sub' : 'main'} ${activeHeadingId === h.id ? 'active' : ''}`}
+                onClick={() => scrollToHeading(h.id)}
+                title={h.text}
+              >
+                <span className="docs-toc-item-text">{h.text}</span>
+              </button>
+            ))}
+          </nav>
+        </aside>
+      )}
     </div>
   );
 }

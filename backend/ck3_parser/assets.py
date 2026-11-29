@@ -39,12 +39,13 @@ class AssetExporter:
         category: str,
         max_size: Tuple[int, int] = (128, 128),
         slug: Optional[str] = None,
+        tint_dark_mask: bool = False,
     ) -> Optional[str]:
         """Convert a CK3 relative `.dds` path to `/assets/<category>/<name>.webp`."""
         if not HAS_PIL or not rel_path:
             return None
 
-        cache_key = f"{category}|{rel_path}|{max_size[0]}x{max_size[1]}|{slug or ''}"
+        cache_key = f"{category}|{rel_path}|{max_size[0]}x{max_size[1]}|{slug or ''}|t{int(tint_dark_mask)}"
         if cache_key in self._cache:
             return self._cache[cache_key]
 
@@ -56,13 +57,14 @@ class AssetExporter:
         sub_dir = self.out_dir / category
         sub_dir.mkdir(parents=True, exist_ok=True)
 
+        tint_sfx = "_g" if tint_dark_mask else ""
         if slug:
             safe = "".join(c if c.isalnum() or c in "_-" else "_" for c in slug)
-            fname = f"{safe}.webp"
+            fname = f"{safe}{tint_sfx}.webp"
         else:
             stem = "".join(c if c.isalnum() or c in "_-" else "_" for c in src.stem)
             h = hashlib.md5(rel_path.lower().encode("utf-8")).hexdigest()[:8]
-            fname = f"{stem}_{h}.webp"
+            fname = f"{stem}_{h}{tint_sfx}.webp"
 
         dst = sub_dir / fname
         url = f"/assets/{category}/{fname}"
@@ -77,6 +79,17 @@ class AssetExporter:
             with Image.open(src) as img:
                 if img.mode not in ("RGBA", "RGB"):
                     img = img.convert("RGBA")
+                elif tint_dark_mask and img.mode != "RGBA":
+                    img = img.convert("RGBA")
+                if tint_dark_mask and img.mode == "RGBA":
+                    # CK3 building type_icons are mostly pure-black (0,0,0) alpha masks;
+                    # tint pure-dark silhouettes to warm antique gold while leaving colored icons intact.
+                    rgba = img.copy()
+                    data = list(rgba.getdata())
+                    max_rgb = max((max(r, g, b) for r, g, b, a in data if a > 64), default=255)
+                    if max_rgb <= 35:
+                        rgba.putdata([(226, 200, 142, a) if a > 0 else (0, 0, 0, 0) for (_, _, _, a) in data])
+                        img = rgba
                 img.thumbnail(max_size, Image.Resampling.LANCZOS)
                 img.save(dst, format="WEBP", quality=82, method=4)
             self.converted_count += 1
@@ -93,9 +106,10 @@ class AssetExporter:
         category: str,
         max_size: Tuple[int, int] = (96, 96),
         slug: Optional[str] = None,
+        tint_dark_mask: bool = False,
     ) -> Optional[str]:
         for rel in candidates:
-            url = self.export_dds(rel, category, max_size=max_size, slug=slug)
+            url = self.export_dds(rel, category, max_size=max_size, slug=slug, tint_dark_mask=tint_dark_mask)
             if url:
                 return url
         return None

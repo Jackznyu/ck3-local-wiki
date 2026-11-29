@@ -1,6 +1,6 @@
 ---
 name: ck3-tall-analyzer
-description: CK3 1.21+ (Florin) 领地种田选址与公国市场分析。直读本地游戏文件获取精确地形、港口、特殊区划、货栈、地区修正、灾害、潜在特产、食物50/50保障、副男爵村庄白嫖潜力与公国市场最优分配，支持常规封建、商共（--mode republic）与庄园小吸大（--mode baron）三种隔离视角。
+description: CK3 1.21+ (Florin) 领地种田选址与公国市场分析。直读本地游戏文件获取精确地形、港口、特殊区划、货栈、地区修正、灾害、潜在特产、食物50/50保障、副男爵村庄白嫖潜力与公国市场最优分配，支持常规封建/氏族/行政/日本/曼荼罗、商共（--mode republic）、庄园小吸大（--mode baron）与游牧牧场（--mode nomad）多政体隔离视角。
 ---
 
 # CK3 1.21+ 领地种田与公国市场分析
@@ -26,17 +26,18 @@ python "f:\Work\ck3-local-wiki\local_skills\ck3-tall-analyzer\scripts\ck3_tall_a
 python "f:\Work\ck3-local-wiki\local_skills\ck3-tall-analyzer\scripts\ck3_tall_analyzer.py" e_italy --date 1066
 python "f:\Work\ck3-local-wiki\local_skills\ck3-tall-analyzer\scripts\ck3_tall_analyzer.py" d_sicily d_lombardia --date 1066 --include-neighbors --details --cultures
 
-# 4. 特化流派隔离开关（不传 --mode 则 100% 为常规封建视角）
+# 4. 特化流派/政体隔离开关（不传 --mode 则 100% 为常规封建视角）
 python "f:\Work\ck3-local-wiki\local_skills\ck3-tall-analyzer\scripts\ck3_tall_analyzer.py" d_sicily d_venice --date 1066 --mode republic --details --cultures
 python "f:\Work\ck3-local-wiki\local_skills\ck3-tall-analyzer\scripts\ck3_tall_analyzer.py" k_hungary --date 867 --mode baron --details
+python "f:\Work\ck3-local-wiki\local_skills\ck3-tall-analyzer\scripts\ck3_tall_analyzer.py" --all --date 1066 --mode nomad --sort nomad --top 10
 
 # 5. 全图/大区反查找地块（--all 扫全图，或换 e_*/--region 扫大区；先 --top N 筛榜，再对前 2~3 名跑 --details）
 python "f:\Work\ck3-local-wiki\local_skills\ck3-tall-analyzer\scripts\ck3_tall_analyzer.py" --all --date 1066 --sort mines --top 10
 python "f:\Work\ck3-local-wiki\local_skills\ck3-tall-analyzer\scripts\ck3_tall_analyzer.py" --all --date 1066 --mode baron --sort baron --top 10
-python "f:\Work\ck3-local-wiki\local_skills\ck3-tall-analyzer\scripts\ck3_tall_analyzer.py" --all --date 1066 --mode republic --sort republic --top 10
+python "f:\Work\ck3-local-wiki\local_skills\ck3-tall-analyzer\scripts\ck3_tall_analyzer.py" --all --date 1066 --sort tall-county --top 10
 ```
 
-关键参数：`--all`、`--sort feudal|republic|baron|mines|religious`、`--top N`、`--date 867|1066|1178|YYYY.M.D`、`--mode feudal|republic|baron`、`--ports all|sea-only`、`--include-neighbors`、`--region <id>`、`--details`、`--cultures`、`--json-out <path>`。
+关键参数：`--all`、`--sort feudal|republic|baron|mines|religious|nomad|tall-county`、`--top N`、`--date 867|1066|1178|YYYY.M.D`、`--mode feudal|republic|baron|nomad`、`--ports all|sea-only`、`--include-neighbors`、`--region <id>`、`--details`、`--cultures`、`--json-out <path>`。
 
 ### 按需参考路由（仅对应场景读取，避免冗余上下文）
 | 触发场景 | 需读取的精简参考文件（位于本 Skill 目录 `references/`） |
@@ -44,6 +45,9 @@ python "f:\Work\ck3-local-wiki\local_skills\ck3-tall-analyzer\scripts\ck3_tall_a
 | 宗教双区流 / 内陆无港娱乐区 / 9 税种×5 属性 / 特殊矿山配村庄 / 车队驿站 | `references/tax-and-religious.md` |
 | 商共 / 共和制选址（配 `--mode republic`） | `references/republic-siting.md` |
 | 庄园家主厅「小吸大」男爵大城流 / 曼荼罗寺庙城堡（配 `--mode baron`） | `references/baron-siphon.md` |
+| 氏族制 / 行政制 / 天朝制 / 贤能制 / 宫帐制（直辖城市、国库与庄园宅邸产货） | `references/governments-settled.md` |
+| 日本律令制 / 总领制 / 东南亚曼荼罗制（低 `domain_limit_max` 卷单县 + 日本庄园集群，配 `--sort tall-county`） | `references/japan-and-mandala.md` |
+| 游牧制牧场肥力 / 畜群 / 蒙古包选址（配 `--mode nomad`） | `references/nomad-siting.md` |
 | 深入分析文化混融与 4 层传承需求（配合 `--cultures`） | `references/cultural-heritages.md` |
 | 如游戏近期热修，查看版本平衡 Diff | `f:\Work\ck3-local-wiki\logs\latest_update_report.md` |
 

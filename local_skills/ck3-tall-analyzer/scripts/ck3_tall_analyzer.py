@@ -342,6 +342,7 @@ def load_province_terrain_and_types(game_dir: Path):
             continue
         info = {
             "county_fertility": 0.0,
+            "county_fertility_growth_add": 0.0,
             "prosperity_growth_factor": 0.0,
             "province_size_baseline_add": 0.0,
             "monthly_tax": 0.0,
@@ -364,7 +365,9 @@ def load_province_terrain_and_types(game_dir: Path):
                             num = float(mv)
                         except Exception:
                             continue
-                    if mk == "prosperity_growth_factor":
+                    if mk == "county_fertility_growth_add":
+                        info["county_fertility_growth_add"] = num
+                    elif mk == "prosperity_growth_factor":
                         info["prosperity_growth_factor"] = num
                     elif mk == "province_size_baseline_add":
                         info["province_size_baseline_add"] = num
@@ -1343,8 +1346,42 @@ VOTIVE_GOODS = {
 }
 
 
+def score_tall_county(c):
+    mine_slots = sum(1 for s in c["special_slots"] if "mine" in s["slot"].lower())
+    other_slots = len(c["special_slots"]) - mine_slots
+    score = (
+        c["barony_count"] * 6.0
+        + (4.0 if c["any_barony_port_ok"] else 0.0)
+        + (1.5 if c["cap_port_ok"] else 0.0)
+        + (5.0 if c["entrepot"] else 0.0)
+        + mine_slots * 11.0
+        + other_slots * 7.0
+        + len(c["regional_modifiers"]) * 3.0
+        + len(c["holy_sites"]) * 4.0
+        + (3.0 if c["capital_terrain"] in ("farmlands", "floodplains", "plains") else 0.0)
+        + len(c["potential_goods"]) * 1.2
+        + sum(1.5 for g in c["potential_goods"] if g in RARE_HIGH_VALUE_GOODS)
+        - (3.0 if c["disasters"] else 0.0)
+    )
+    return round(score, 4)
+
+
 def score_duchy_for_sort(r, sort_by, cult_info):
     mo = r["market_opt"]
+    if sort_by == "nomad":
+        np = r["nomad_profile"]
+        score = (
+            np["avg_county_fertility_cap"] * 1.4
+            + np["avg_county_fertility_growth"] * 80.0
+            + min(np["total_fertility_cap"], 900.0) * 0.12
+            + np["best_county_fertility_cap"] * 0.4
+        )
+        return (round(score, 4), np["avg_county_fertility_cap"], np["total_fertility_cap"])
+    if sort_by == "tall-county":
+        c_scores = sorted((score_tall_county(c) for c in r["counties"]), reverse=True)
+        top1 = c_scores[0] if c_scores else 0.0
+        top2_avg = round(sum(c_scores[:2]) / max(1, min(2, len(c_scores))), 4)
+        return (top1, top2_avg, r["total_baronies"])
     if sort_by == "mines":
         special_mines = len(r.get("special_mine_slots", []))
         precious_counties = sum(1 for c in r["counties"] if set(c["potential_goods"]) & MINE_PRECIOUS_GOODS)
@@ -1629,12 +1666,24 @@ def run_analysis(game_dir: Path, selected_duchies, start_date, port_mode="all", 
             else:
                 max_sub_cities = sub_cities + max(0, sub_empty - 1)
 
+            # Per-barony nomad fertility summation (00_terrains.txt + 00_county_fertility.txt)
+            c_fert_cap = round(sum(terrains.get(b["terrain"], {}).get("county_fertility", 0.0) for b in b_details), 1)
+            c_fert_growth = round(sum(terrains.get(b["terrain"], {}).get("county_fertility_growth_add", 0.0) for b in b_details), 2)
+            t0_fert_b = sum(1 for b in b_details if b["terrain"] in ("farmlands", "steppe", "oasis"))
+            t1_fert_b = sum(1 for b in b_details if b["terrain"] in ("plains", "floodplains"))
+            is_nomad_cap = (cap_ph.get("holding") in ("nomad_holding", "herder_holding"))
+
             duchy_counties_data.append({
                 "id": c_id,
                 "zh": T(c_id, loc),
                 "is_duchy_capital": (d_info["capital"] == c_id),
                 "barony_count": len(c_info["baronies"]),
                 "holdings": dict(holding_counts),
+                "fertility_cap": c_fert_cap,
+                "fertility_growth": c_fert_growth,
+                "t0_fert_baronies": t0_fert_b,
+                "t1_fert_baronies": t1_fert_b,
+                "is_nomad_start": is_nomad_cap,
                 "sub_cities": sub_cities,
                 "sub_empty": sub_empty,
                 "sub_locked": sub_locked,
@@ -1855,6 +1904,35 @@ def run_analysis(game_dir: Path, selected_duchies, start_date, port_mode="all", 
                 "local_lux_cons_goods_zh": lux_cons_local,
             }
 
+        if mode == "nomad" or sort_by == "nomad":
+            total_fc = round(sum(c["fertility_cap"] for c in duchy_counties_data), 1)
+            total_fg = round(sum(c["fertility_growth"] for c in duchy_counties_data), 2)
+            avg_fc = round(total_fc / max(1, len(c_list)), 1)
+            avg_fg = round(total_fg / max(1, len(c_list)), 2)
+            best_fc_c = max(duchy_counties_data, key=lambda c: (c["fertility_cap"], c["fertility_growth"]))
+            t0_b = sum(c["t0_fert_baronies"] for c in duchy_counties_data)
+            t1_b = sum(c["t1_fert_baronies"] for c in duchy_counties_data)
+            nomad_start_cnt = sum(1 for c in duchy_counties_data if c["is_nomad_start"])
+            duchy_entry["nomad_profile"] = {
+                "total_fertility_cap": total_fc,
+                "avg_county_fertility_cap": avg_fc,
+                "best_county_fertility_cap": best_fc_c["fertility_cap"],
+                "best_county_zh": f"{best_fc_c['zh']}({int(best_fc_c['fertility_cap'])}/{best_fc_c['fertility_growth']:+.2f})",
+                "total_fertility_growth": total_fg,
+                "avg_county_fertility_growth": avg_fg,
+                "t0_baronies": t0_b,
+                "t1_baronies": t1_b,
+                "high_fert_ratio": round((t0_b + t1_b) / max(1, total_baronies), 2),
+                "nomad_start_counties": nomad_start_cnt,
+            }
+
+        if sort_by == "tall-county" and duchy_counties_data:
+            best_tc = max(duchy_counties_data, key=score_tall_county)
+            spec_s = f",特{len(best_tc['special_slots'])}" if best_tc["special_slots"] else ""
+            ent_s = ",货栈" if best_tc["entrepot"] else ""
+            port_s = "有港" if best_tc["any_barony_port_ok"] else "无港"
+            duchy_entry["best_tall_county"] = f"{best_tc['zh']}({best_tc['barony_count']}男,{best_tc['capital_terrain_zh']},{port_s}{spec_s}{ent_s})"
+
         results.append(duchy_entry)
 
     if sort_by:
@@ -1871,8 +1949,8 @@ def main():
     parser.add_argument("--region", action="append", default=[], help="Geographical region ID from map_data/geographical_regions")
     parser.add_argument("--search", help="Search title IDs by Chinese/English keyword and exit")
     parser.add_argument("--date", default="1066", help="Start date: 867, 1066, 1178, or YYYY.M.D (default: 1066)")
-    parser.add_argument("--mode", choices=["feudal", "republic", "baron"], default="feudal", help="Analysis perspective: feudal (default), republic (merchant demand/arbitrage), or baron (small-capital Lord's Chamber siphoning urbanized city barons)")
-    parser.add_argument("--sort", choices=["feudal", "republic", "baron", "mines", "religious"], default=None, help="Sort duchies by archetype fitness: feudal, republic, baron, mines, or religious")
+    parser.add_argument("--mode", choices=["feudal", "republic", "baron", "nomad"], default="feudal", help="Analysis perspective: feudal (default), republic (merchant demand/arbitrage), baron (small-capital Lord's Chamber siphoning urbanized city barons), or nomad (county fertility/herd pasture)")
+    parser.add_argument("--sort", choices=["feudal", "republic", "baron", "mines", "religious", "nomad", "tall-county"], default=None, help="Sort duchies by archetype fitness: feudal, republic, baron, mines, religious, nomad, or tall-county")
     parser.add_argument("--top", type=int, default=None, help="Show only the top N duchies after sorting (or first N duchies)")
     parser.add_argument("--ports", choices=["all", "sea-only"], default="all", help="Port rule: all (sea+navigable river) or sea-only")
     parser.add_argument("--include-neighbors", action="store_true", help="Also include 1-hop neighboring duchies")
@@ -1978,6 +2056,19 @@ def main():
                 f"食50/50核爆(谷/肉各):Lv7需{bp['food_each_lv7']}/Lv9需{bp['food_each_lv9']}[{bp['food_pressure']}] | "
                 f"家主厅奢侈消费品:需{bp['chamber_lux_need_lv5']}({lux_s}) | 舒适品潜力县:{bp['comfort_counties']}/{r['county_count']}"
             )
+    elif args.mode == "nomad":
+        print(f"=== CK3 1.21 Nomad Pasture (游牧肥力/畜群) Siting Summary | Date={args.date} | Duchies={len(results)}{top_hdr}{sort_hdr} ===")
+        for r in results:
+            np = r["nomad_profile"]
+            start_tag = f"开局游牧{np['nomad_start_counties']}/{r['county_count']}" if np["nomad_start_counties"] else "全定居(需夷平/转游牧)"
+            print(
+                f"{r['duchy_zh']}({r['duchy_id']})[{r['kingdom_zh']}]: "
+                f"{r['county_count']}伯/{r['total_baronies']}男 | "
+                f"肥力上限总:{int(np['total_fertility_cap'])}(均县{np['avg_county_fertility_cap']},最强:{np['best_county_zh']}) | "
+                f"月肥力增长:总+{np['total_fertility_growth']:.2f}(均县+{np['avg_county_fertility_growth']:.2f}) | "
+                f"高肥男爵(T0农田草原绿洲{np['t0_baronies']}+T1平原泛滥{np['t1_baronies']}={np['high_fert_ratio']:.0%}) | "
+                f"{start_tag} | 洪灾:{r['disaster_counties']}"
+            )
     else:
         print(f"=== CK3 1.21 Tall-Play Summary | Date={args.date} | Ports={args.ports} | Duchies={len(results)}{top_hdr}{sort_hdr} ===")
         for r in results:
@@ -1995,6 +2086,11 @@ def main():
             elif args.sort == "republic":
                 rp = r["republic_profile"]
                 sort_tag = f" | 商共高价缺口:{rp['top12_clean_import_deficit_count']}/{rp['top12_total_count']}[{rp['container_tier']}]"
+            elif args.sort == "nomad":
+                np = r["nomad_profile"]
+                sort_tag = f" | 肥力总:{int(np['total_fertility_cap'])}(均县{np['avg_county_fertility_cap']},月+{np['avg_county_fertility_growth']:.2f})"
+            elif args.sort == "tall-county":
+                sort_tag = f" | ★最强单县:{r.get('best_tall_county', '-')}"
             print(
                 f"{r['duchy_zh']}({r['duchy_id']})[{r['kingdom_zh']}]: "
                 f"{r['county_count']}伯/{r['total_baronies']}男(均{r['avg_baronies']}/去低均{r['core_avg_baronies']},可选共和:{r['suggested_republic_county']}) | "
@@ -2027,6 +2123,11 @@ def main():
                 print(f"    核心商品刚需: 家主厅V需奢侈消费品{bp['chamber_lux_need_lv5']}({lux_s}) | 娱乐大城舒适品潜力县:{bp['comfort_counties']}/{r['county_count']}")
                 if r["neighbor_supply_for_missing_basic"]:
                     print(f"    1跳邻补(配给路线候选): {r['neighbor_supply_for_missing_basic']}")
+            elif args.mode == "nomad":
+                np = r["nomad_profile"]
+                print(f"\n>>> 【{r['duchy_zh']}】({r['duchy_id']}) [游牧牧场视角] 所属:{r['kingdom_zh']} | 首府:{r['capital_county_zh']} | 邻接:{','.join(r['neighbor_duchies_zh'])}")
+                print(f"    牧场肥力总账: 总上限{int(np['total_fertility_cap'])}(均县{np['avg_county_fertility_cap']},最强:{np['best_county_zh']}) | 月增长总+{np['total_fertility_growth']:.2f}(均县+{np['avg_county_fertility_growth']:.2f})")
+                print(f"    高肥地形构成: T0(农田/草原/绿洲){np['t0_baronies']}男 + T1(平原/泛滥){np['t1_baronies']}男 / 共{r['total_baronies']}男 ({np['high_fert_ratio']:.0%}) | 开局游牧县:{np['nomad_start_counties']}/{r['county_count']}")
             else:
                 v_note = f" (村庄白嫖可补:{mo['village_covered_low_margin_zh']})" if mo["village_covered_low_margin_zh"] else ""
                 print(f"\n>>> 【{r['duchy_zh']}】({r['duchy_id']}) 所属:{r['kingdom_zh']} | 首府:{r['capital_county_zh']} | 可选共和位:{r['suggested_republic_county']} | 邻接:{','.join(r['neighbor_duchies_zh'])}")
@@ -2058,6 +2159,9 @@ def main():
                 elif args.mode == "baron":
                     print(f"      ★小吸大副城槽: 最多{c['max_sub_cities']}座副城 (已建副城{c['sub_cities']}+空地{c['sub_empty']}, 占死堡/寺{c['sub_locked']}; 注:副城无港口区,首府留小庄园+家主厅V)")
                     print(f"      潜力:{c['potential_goods_zh']} (参考主资源区:{a['district_zh']})")
+                elif args.mode == "nomad":
+                    start_h = "游牧/牧民" if c["is_nomad_start"] else "定居(需夷平)"
+                    print(f"      ★牧场肥力: 上限{int(c['fertility_cap'])} | 月增长+{c['fertility_growth']:.2f} | 地形:{c['all_terrains']} | 开局:{start_h}")
                 else:
                     print(f"      潜力:{c['potential_goods_zh']} => 推荐:{a['district_zh']}(主{a['primary_zh']}|加{a['processed_zh']})")
                 if c["entrepot"]:

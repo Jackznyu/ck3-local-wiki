@@ -43,7 +43,7 @@ import { ReligionsView } from './components/ReligionsView';
 import { StackingView, type StackingPayload, type WikiJumpTab } from './components/StackingView';
 import { TraitsView } from './components/TraitsView';
 import { WikiTable, type WikiChapter } from './components/WikiTable';
-import { localDocs } from 'virtual:local-docs';
+import { localDocs, type LocalDocItem } from 'virtual:local-docs';
 import type { ChangelogData, Decision, LinkedEvent, WikiMeta } from './types';
 import type { CulturesPayload, ReligionsPayload, TraitsPayload } from './typesPhase2';
 import type {
@@ -102,6 +102,7 @@ export default function App() {
 
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [docsList, setDocsList] = useState<LocalDocItem[]>(localDocs);
 
   // UI preferences
   const [theme, setTheme] = useState<'dark' | 'parchment'>('dark');
@@ -149,6 +150,25 @@ export default function App() {
       setToast((prev) => (prev === msg ? null : prev));
     }, 3200);
   }, []);
+
+  const handleDeleteDoc = useCallback(
+    async (doc: LocalDocItem) => {
+      const resp = await fetch('/__local-docs/delete', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ filename: doc.filename }),
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok || !data.ok) {
+        const msg = data.error || `HTTP ${resp.status}`;
+        showToast(`删除失败：${msg}`);
+        throw new Error(msg);
+      }
+      setDocsList((prev) => prev.filter((d) => d.id !== doc.id));
+      showToast(`已删除《${doc.title}》（${doc.filename}）`);
+    },
+    [showToast]
+  );
 
   const handleCopyTallSkill = useCallback(async () => {
     try {
@@ -564,14 +584,6 @@ export default function App() {
     setEventsLimit(EVENTS_PAGE_SIZE);
   }, [query, nsFilter, hideHiddenEvents, onlyEventsWithChoices]);
 
-  const jumpToChapter = (chapterId: string) => {
-    setActiveTab('decisions');
-    setCollapsedChapters((prev) => ({ ...prev, [chapterId]: false }));
-    window.setTimeout(() => {
-      document.getElementById(`chapter-${chapterId}`)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
-    }, 30);
-  };
-
   const expandAllChapters = () => setCollapsedChapters({});
   const collapseAllChapters = () => {
     const next: Record<string, boolean> = {};
@@ -788,7 +800,7 @@ export default function App() {
                 <FileText size={15} />
                 <span>攻略文档库</span>
               </span>
-              <span className="nav-badge">{localDocs.length}</span>
+              <span className="nav-badge">{docsList.length}</span>
             </button>
 
             <button
@@ -817,26 +829,7 @@ export default function App() {
           </div>
         </div>
 
-        {/* Sticky Chapter Table of Contents on Decisions tab */}
-        {activeTab === 'decisions' && (
-          <div className="toc-box">
-            <div className="nav-section-label">章节目录（{chapters.length}）</div>
-            {chapters.map((ch) => (
-              <button
-                key={ch.id}
-                type="button"
-                className="toc-item"
-                onClick={() => jumpToChapter(ch.id)}
-                title={ch.title}
-              >
-                <span className="toc-item-label">{ch.title}</span>
-                <span className="nav-badge">{ch.items.length}</span>
-              </button>
-            ))}
-          </div>
-        )}
-
-        {activeTab !== 'decisions' && <div style={{ flex: 1 }} />}
+        <div style={{ flex: 1 }} />
 
         <div className="sidebar-footer">
           <div className="tool-row">
@@ -1291,9 +1284,10 @@ export default function App() {
 
         {activeTab === 'docs' && (
           <DocsView
-            docs={localDocs}
+            docs={docsList}
             query={query}
             onCopy={handleCopy}
+            onDeleteDoc={handleDeleteDoc}
           />
         )}
 

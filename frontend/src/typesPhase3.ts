@@ -39,6 +39,7 @@ export interface BuildingTier {
   level: number;
   name_zh: string;
   cost: string;
+  district_level_req?: number | null;
   modifiers: string[];
 }
 
@@ -48,6 +49,7 @@ export interface BuildingLine {
   category_id: string;
   category_zh: string;
   category_order: number;
+  districts?: string[];
   name_zh: string;
   name_en: string;
   desc_zh: string;
@@ -62,6 +64,7 @@ export interface BuildingsPayload {
   buildings: BuildingLine[];
   raw_levels_total: number;
   categories: { name: string; count: number }[];
+  districts?: { name: string; count: number }[];
 }
 
 export interface LegacyPerk {

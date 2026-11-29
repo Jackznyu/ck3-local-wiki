@@ -126,6 +126,23 @@ def tokenize(text: str) -> List[Tuple[str, str, int, int]]:
             i += 1
             continue
 
+        # Bracketed Clausewitz math expression: @[ ... ] (may contain spaces/operators)
+        if ch == "@" and i + 1 < n and text[i + 1] == "[":
+            start = i
+            i += 2
+            depth = 1
+            while i < n and depth > 0:
+                c = text[i]
+                if c == "[":
+                    depth += 1
+                elif c == "]":
+                    depth -= 1
+                elif c == "\n":
+                    break
+                i += 1
+            tokens.append((T_WORD, text[start:i], start, i))
+            continue
+
         # Bare word / identifier / number / variable
         start = i
         while i < n:

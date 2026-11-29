@@ -1,5 +1,6 @@
-# Personal local docs & update diff logs
-docs/
+# Personal local docs (keep shared CK3 1.21 mechanics reference) & update diff logs
+docs/*
+!docs/03-ck3-121-贸易供需与经济机制源码考据.md
 logs/
 
 # Extracted Paradox / CK3 game assets & generated data (regenerated locally via sync-data.bat)

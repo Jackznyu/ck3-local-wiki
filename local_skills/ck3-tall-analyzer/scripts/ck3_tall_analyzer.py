@@ -1,0 +1,1653 @@
+#!/usr/bin/env python3
+"""
+CK3 1.21+ (Florin) Tall-Play Territory & Duchy Market Analyzer.
+Reads local Crusader Kings III game files directly (zero guesswork):
+  - De jure hierarchy (empire -> kingdom -> duchy -> county -> barony)
+  - Exact pixel adjacency on provinces.png (coastal, navigable major rivers, neighbor markets)
+  - Starting holdings, province_size, prosperity, culture, rite, special slots (history + game_start.txt)
+  - Permanent regional county modifiers (game_start.txt + common/modifiers)
+  - Entrepot hubs, roads, winter climate, natural disaster flood regions, holy sites
+  - Potential trade goods & exact combinatorial optimization of 1-per-county primary Resource Districts
+    to maximize Basic (8) & Total (20) trade need categories and detect conflicts ("互卡").
+"""
+
+import argparse
+import collections
+import json
+import re
+import sys
+from pathlib import Path
+from PIL import Image
+
+DEFAULT_GAME_DIR = Path(r"C:\Program Files (x86)\Steam\steamapps\common\Crusader Kings III\game")
+
+PRESET_DATES = {
+    "867": (867, 1, 1),
+    "1066": (1066, 9, 15),
+    "1178": (1178, 10, 1),
+}
+
+# 8 Basic categories (16 goods with is_basic = yes): transferable via free Distribution Routes!
+BASIC_CATEGORIES = [
+    "trade_category_alcohol",
+    "trade_category_cereals",
+    "trade_category_meat",
+    "trade_category_beasts_of_burden",
+    "trade_category_carpentry_supplies",
+    "trade_category_base_metals",
+    "trade_category_precious_metals",
+    "trade_category_stone",
+]
+
+# 4 Non-basic low-margin blind-spot categories: CANNOT use Distribution Routes & low base_price (hardest to rely on early AI merchants)
+NON_BASIC_LOW_MARGIN_CATEGORIES = [
+    "trade_category_comforts",
+    "trade_category_fabrics",
+    "trade_category_clothes",
+    "trade_category_books",
+]
+
+# 8 Non-basic high-value / specialized categories: CANNOT use Distribution Routes, but high base_price (0.068~0.16) attracts merchants mid/late game
+NON_BASIC_HIGH_VALUE_CATEGORIES = [
+    "trade_category_salt",
+    "trade_category_alum",
+    "trade_category_dyes",
+    "trade_category_luxury_consumption",
+    "trade_category_luxury_items",
+    "trade_category_jewelry_materials",
+    "trade_category_incense",
+    "trade_category_medicaments",
+]
+
+# Goods that non-capital barony Villages (farming_fields / communal_plantations / meadowlands_pastures / communal_woodland / pit_mining)
+# can harvest via province_potential_trade_good_modifier at Lv5 (amount per barony)
+VILLAGE_FREERIDE_OUTPUT_LV5 = {
+    "trade_good_grain": 75, "trade_good_millet": 75, "trade_good_rice": 75,
+    "trade_good_cotton": 75, "trade_good_hemp": 75, "trade_good_flax": 75,
+    "trade_good_sugar": 75, "trade_good_spices": 75, "trade_good_fruit": 75,
+    "trade_good_wine": 75, "trade_good_incense": 75, "trade_good_tea": 75,
+    "trade_good_cattle": 75, "trade_good_wool": 75, "trade_good_horses": 75,
+    "trade_good_wood": 75, "trade_good_honey": 75, "trade_good_stone": 75,
+    "trade_good_salt": 50, "trade_good_alum": 50,
+    "trade_good_iron": 25, "trade_good_copper": 25,
+    "trade_good_gold": 10, "trade_good_silver": 10, "trade_good_gems": 10, "trade_good_jade": 10,
+    "trade_good_furs": 30,
+}
+
+RARE_HIGH_VALUE_GOODS = {
+    "trade_good_cotton", "trade_good_silk", "trade_good_spices", "trade_good_gold",
+    "trade_good_silver", "trade_good_gems", "trade_good_jade", "trade_good_amber",
+    "trade_good_alum", "trade_good_salt", "trade_good_dyes", "trade_good_ivory",
+    "trade_good_sugar", "trade_good_incense", "trade_good_tea",
+}
+
+
+def strip_comments(text: str) -> str:
+    out = []
+    for line in text.splitlines():
+        in_q = False
+        esc = False
+        cut = len(line)
+        for i, ch in enumerate(line):
+            if esc:
+                esc = False
+                continue
+            if ch == "\\":
+                esc = True
+                continue
+            if ch == '"':
+                in_q = not in_q
+            elif ch == "#" and not in_q:
+                cut = i
+                break
+        out.append(line[:cut])
+    return "\n".join(out)
+
+
+def tokenize(text: str):
+    text = strip_comments(text)
+    pattern = re.compile(r'"(?:\\.|[^"\\])*"|[{}]|>=|<=|!=|=|>|<|[^\s{}=<>!]+')
+    return pattern.findall(text)
+
+
+def parse_block(tokens, idx=0):
+    items = []
+    n = len(tokens)
+    while idx < n:
+        tok = tokens[idx]
+        if tok == "}":
+            return items, idx + 1
+        if idx + 1 < n and tokens[idx + 1] in ("=", ">", "<", ">=", "<=", "!="):
+            key = tok.strip('"')
+            op = tokens[idx + 1]
+            idx += 2
+            if idx >= n:
+                break
+            if tokens[idx] == "{":
+                val, idx = parse_block(tokens, idx + 1)
+            else:
+                val = tokens[idx].strip('"')
+                idx += 1
+            items.append((key, op, val))
+        elif tok == "{":
+            val, idx = parse_block(tokens, idx + 1)
+            items.append((None, None, val))
+        else:
+            items.append((None, None, tok.strip('"')))
+            idx += 1
+    return items, idx
+
+
+def parse_file(path: Path):
+    txt = path.read_text(encoding="utf-8-sig", errors="ignore")
+    tokens = tokenize(txt)
+    items, _ = parse_block(tokens, 0)
+    return items
+
+
+def parse_date_arg(s: str):
+    s = s.strip()
+    if s in PRESET_DATES:
+        return PRESET_DATES[s]
+    m = re.match(r"^(\d+)\.(\d+)\.(\d+)$", s)
+    if m:
+        return (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+    if s.isdigit():
+        return (int(s), 1, 1)
+    raise ValueError(f"Unsupported date format: {s} (use 867 / 1066 / 1178 / YYYY.M.D)")
+
+
+def parse_date_key(s: str):
+    m = re.match(r"^(\d+)\.(\d+)\.(\d+)$", s)
+    if not m:
+        return None
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+
+
+def load_localization(game_dir: Path):
+    loc = {}
+    loc_dir = game_dir / "localization" / "simp_chinese"
+    line_re = re.compile(r'^\s*([A-Za-z0-9_.\-]+):\d*\s*"((?:[^"\\]|\\.)*)"')
+    for p in loc_dir.rglob("*.yml"):
+        try:
+            txt = p.read_text(encoding="utf-8-sig", errors="ignore")
+        except Exception:
+            continue
+        for ln in txt.splitlines():
+            m = line_re.match(ln)
+            if m:
+                k, v = m.group(1), m.group(2)
+                if k not in loc:
+                    loc[k] = v
+    return loc
+
+
+def clean_loc(s: str, loc: dict, depth=0):
+    if not s or depth > 4:
+        return s
+
+    def repl(m):
+        ref = m.group(1).split("|")[0]
+        return clean_loc(loc.get(ref, ref), loc, depth + 1)
+
+    s = re.sub(r"\$([^$]+)\$", repl, s)
+    s = re.sub(r"#[A-Za-z_!]+", "", s)
+    s = re.sub(r"\[([^|\]]+)\|[^\]]+\]", r"\1", s)
+    s = re.sub(r"@[\w]+!", "", s)
+    return s.strip()
+
+
+def T(key: str, loc: dict, fallback=None):
+    if key in loc:
+        return clean_loc(loc[key], loc)
+    return fallback if fallback is not None else key
+
+
+def load_landed_titles(game_dir: Path):
+    empires = {}
+    kingdoms = {}
+    duchies = {}
+    counties = {}
+    baronies = {}
+    prov_to_barony = {}
+
+    def walk(items, cur_e=None, cur_k=None, cur_d=None, cur_c=None):
+        for k, op, v in items:
+            if not isinstance(k, str) or not isinstance(v, list):
+                continue
+            if k.startswith("h_") or k.startswith("e_"):
+                if k not in empires:
+                    empires[k] = {"id": k, "kingdoms": [], "capital": None}
+                for sk, _, sv in v:
+                    if sk == "capital" and isinstance(sv, str):
+                        empires[k]["capital"] = sv
+                walk(v, cur_e=k, cur_k=None, cur_d=None, cur_c=None)
+            elif k.startswith("k_"):
+                if k not in kingdoms:
+                    kingdoms[k] = {"id": k, "empire": cur_e, "duchies": [], "capital": None}
+                    if cur_e and k not in empires[cur_e]["kingdoms"]:
+                        empires[cur_e]["kingdoms"].append(k)
+                for sk, _, sv in v:
+                    if sk == "capital" and isinstance(sv, str):
+                        kingdoms[k]["capital"] = sv
+                walk(v, cur_e=cur_e, cur_k=k, cur_d=None, cur_c=None)
+            elif k.startswith("d_"):
+                if k not in duchies:
+                    duchies[k] = {"id": k, "kingdom": cur_k, "empire": cur_e, "counties": [], "capital": None}
+                    if cur_k and k not in kingdoms[cur_k]["duchies"]:
+                        kingdoms[cur_k]["duchies"].append(k)
+                for sk, _, sv in v:
+                    if sk == "capital" and isinstance(sv, str):
+                        duchies[k]["capital"] = sv
+                walk(v, cur_e=cur_e, cur_k=cur_k, cur_d=k, cur_c=None)
+            elif k.startswith("c_"):
+                if k not in counties:
+                    counties[k] = {
+                        "id": k,
+                        "duchy": cur_d,
+                        "kingdom": cur_k,
+                        "empire": cur_e,
+                        "baronies": [],
+                        "capital_barony": None,
+                    }
+                    if cur_d and k not in duchies[cur_d]["counties"]:
+                        duchies[cur_d]["counties"].append(k)
+                walk(v, cur_e=cur_e, cur_k=cur_k, cur_d=cur_d, cur_c=k)
+            elif k.startswith("b_"):
+                pid = None
+                for sk, _, sv in v:
+                    if sk == "province" and isinstance(sv, str) and sv.isdigit():
+                        pid = int(sv)
+                if cur_c:
+                    baronies[k] = {"id": k, "county": cur_c, "duchy": cur_d, "kingdom": cur_k, "province": pid}
+                    counties[cur_c]["baronies"].append(k)
+                    if counties[cur_c]["capital_barony"] is None:
+                        counties[cur_c]["capital_barony"] = k
+                    if pid is not None:
+                        prov_to_barony[pid] = k
+
+    for p in sorted((game_dir / "common" / "landed_titles").glob("*.txt")):
+        walk(parse_file(p))
+    return empires, kingdoms, duchies, counties, baronies, prov_to_barony
+
+
+def load_geographical_regions(game_dir: Path, duchies, counties, baronies, prov_to_barony):
+    raw_regions = {}
+    for p in (game_dir / "map_data" / "geographical_regions").glob("*.txt"):
+        for k, _, v in parse_file(p):
+            if not isinstance(k, str) or not isinstance(v, list):
+                continue
+            entry = {"regions": [], "duchies": [], "counties": [], "provinces": []}
+            for sk, _, sv in v:
+                if sk in entry and isinstance(sv, list):
+                    entry[sk].extend(x for _, _, x in sv if isinstance(x, str))
+            raw_regions[k] = entry
+
+    def resolve_duchies(rname, seen=None):
+        if seen is None:
+            seen = set()
+        if rname in seen or rname not in raw_regions:
+            return []
+        seen.add(rname)
+        out = []
+        r = raw_regions[rname]
+        for sub in r["regions"]:
+            out.extend(resolve_duchies(sub, seen))
+        for d in r["duchies"]:
+            if d in duchies:
+                out.append(d)
+        for c in r["counties"]:
+            if c in counties and counties[c]["duchy"]:
+                out.append(counties[c]["duchy"])
+        for pid_s in r["provinces"]:
+            if pid_s.isdigit():
+                b = prov_to_barony.get(int(pid_s))
+                if b and baronies[b]["duchy"]:
+                    out.append(baronies[b]["duchy"])
+        # deduplicate preserving order
+        dedup = []
+        s = set()
+        for d in out:
+            if d not in s:
+                s.add(d)
+                dedup.append(d)
+        return dedup
+
+    return raw_regions, resolve_duchies
+
+
+def load_province_terrain_and_types(game_dir: Path):
+    prov_terrain = {}
+    default_land = "plains"
+    pt_file = game_dir / "common" / "province_terrain" / "00_province_terrain.txt"
+    for ln in pt_file.read_text(encoding="utf-8-sig", errors="ignore").splitlines():
+        ln = ln.split("#")[0].strip()
+        if "=" not in ln:
+            continue
+        k, v = [x.strip() for x in ln.split("=", 1)]
+        if k == "default_land":
+            default_land = v
+        elif k.isdigit():
+            prov_terrain[int(k)] = v
+
+    svals = {}
+    for p in (game_dir / "common" / "script_values").glob("*.txt"):
+        txt = p.read_text(encoding="utf-8-sig", errors="ignore")
+        for m in re.finditer(r"^([a-zA-Z0-9_]+)\s*=\s*(-?[\d.]+)", txt, re.M):
+            svals[m.group(1)] = float(m.group(2))
+
+    terrains = {}
+    for k, _, v in parse_file(game_dir / "common" / "terrain_types" / "00_terrains.txt"):
+        if not isinstance(k, str) or not isinstance(v, list):
+            continue
+        info = {
+            "county_fertility": 0.0,
+            "prosperity_growth_factor": 0.0,
+            "province_size_baseline_add": 0.0,
+            "monthly_tax": 0.0,
+            "good_prod_mult": {},
+            "cat_prod_mult": {},
+        }
+        for sk, _, sv in v:
+            if sk == "county_fertility":
+                try:
+                    info["county_fertility"] = float(sv)
+                except Exception:
+                    pass
+            elif sk == "province_modifier" and isinstance(sv, list):
+                for mk, _, mv in sv:
+                    if not isinstance(mk, str) or not isinstance(mv, str):
+                        continue
+                    num = svals.get(mv)
+                    if num is None:
+                        try:
+                            num = float(mv)
+                        except Exception:
+                            continue
+                    if mk == "prosperity_growth_factor":
+                        info["prosperity_growth_factor"] = num
+                    elif mk == "province_size_baseline_add":
+                        info["province_size_baseline_add"] = num
+                    elif mk.startswith("monthly_") and mk.endswith("_tax"):
+                        info["monthly_tax"] += num
+                    elif mk.startswith("trade_good_") and mk.endswith("_production_mult"):
+                        gkey = mk[:-len("_production_mult")]
+                        info["good_prod_mult"][gkey] = num
+                    elif mk.startswith("trade_category_") and mk.endswith("_production_mult"):
+                        ckey = mk[:-len("_production_mult")]
+                        info["cat_prod_mult"][ckey] = num
+        terrains[k] = info
+
+    winter_bias = {}
+    wb_vars = {}
+    wb_txt = (game_dir / "common" / "province_terrain" / "01_province_properties.txt").read_text(encoding="utf-8-sig", errors="ignore")
+    for m in re.finditer(r"^(@[a-zA-Z0-9_]+)\s*=\s*([\d.]+)", wb_txt, re.M):
+        wb_vars[m.group(1)] = float(m.group(2))
+    for k, _, v in parse_file(game_dir / "common" / "province_terrain" / "01_province_properties.txt"):
+        if isinstance(k, str) and k.isdigit() and isinstance(v, list):
+            for sk, _, sv in v:
+                if sk == "winter_severity_bias":
+                    val = wb_vars.get(sv)
+                    if val is None:
+                        try:
+                            val = float(sv)
+                        except Exception:
+                            val = 0.0
+                    winter_bias[int(k)] = val
+
+    return prov_terrain, default_land, terrains, winter_bias
+
+
+def load_map_metadata(game_dir: Path):
+    rgb_to_pid = {}
+    pid_to_rgb = {}
+    pid_to_name = {}
+    with open(game_dir / "map_data" / "definition.csv", encoding="utf-8-sig", errors="ignore") as f:
+        for ln in f:
+            parts = ln.strip().split(";")
+            if len(parts) >= 5 and parts[0].isdigit():
+                pid = int(parts[0])
+                r, g, b = int(parts[1]), int(parts[2]), int(parts[3])
+                rgb_to_pid[(r, g, b)] = pid
+                pid_to_rgb[pid] = (r, g, b)
+                pid_to_name[pid] = parts[4]
+
+    sea_zones = set()
+    river_provinces = set()
+    lakes = set()
+    dm_txt = strip_comments((game_dir / "map_data" / "default.map").read_text(encoding="utf-8-sig", errors="ignore"))
+    for kind, target in (("sea_zones", sea_zones), ("river_provinces", river_provinces), ("lakes", lakes)):
+        for m in re.finditer(rf"{kind}\s*=\s*(RANGE|LIST)\s*\{{([^}}]+)\}}", dm_txt):
+            mode, body = m.group(1), m.group(2)
+            nums = [int(x) for x in body.split() if x.isdigit()]
+            if mode == "RANGE" and len(nums) == 2:
+                target.update(range(nums[0], nums[1] + 1))
+            elif mode == "LIST":
+                target.update(nums)
+
+    climate = {}
+    for k, _, v in parse_file(game_dir / "map_data" / "climate.txt"):
+        if isinstance(k, str) and isinstance(v, list):
+            for _, _, sv in v:
+                if isinstance(sv, str) and sv.isdigit():
+                    climate[int(sv)] = k
+
+    entrepot_counties = set()
+    entrepot_provinces = set()
+    for k, _, v in parse_file(game_dir / "map_data" / "geographical_regions" / "entrepot_regions.txt"):
+        if k == "entrepot_counties_region" and isinstance(v, list):
+            for sk, _, sv in v:
+                if sk == "counties" and isinstance(sv, list):
+                    entrepot_counties.update(x for _, _, x in sv if isinstance(x, str))
+        elif k == "entrepot_provinces_region" and isinstance(v, list):
+            for sk, _, sv in v:
+                if sk == "provinces" and isinstance(sv, list):
+                    entrepot_provinces.update(int(x) for _, _, x in sv if isinstance(x, str) and x.isdigit())
+
+    county_disasters = collections.defaultdict(list)
+    for k, _, v in parse_file(game_dir / "map_data" / "geographical_regions" / "10_natural_disaster_regions.txt"):
+        if isinstance(k, str) and isinstance(v, list):
+            for sk, _, sv in v:
+                if sk == "counties" and isinstance(sv, list):
+                    for _, _, c in sv:
+                        if isinstance(c, str):
+                            county_disasters[c].append(k)
+
+    prov_roads = collections.defaultdict(list)
+    for p in (game_dir / "common" / "roads" / "road_types").glob("*.txt"):
+        for k, _, v in parse_file(p):
+            if not isinstance(k, str) or not isinstance(v, list):
+                continue
+            tier = 0
+            is_sea = False
+            provs = []
+            for sk, _, sv in v:
+                if sk == "tier" and isinstance(sv, str) and sv.isdigit():
+                    tier = int(sv)
+                elif sk == "spline_asset_id" and sv == "1":
+                    is_sea = True
+                elif sk == "provinces" and isinstance(sv, list):
+                    provs = [int(x) for _, _, x in sv if isinstance(x, str) and x.isdigit()]
+            for pid in provs:
+                prov_roads[pid].append((k, tier, is_sea))
+
+    return (
+        rgb_to_pid, pid_to_rgb, pid_to_name, sea_zones, river_provinces, lakes,
+        climate, entrepot_counties, entrepot_provinces, county_disasters, prov_roads,
+    )
+
+
+def compute_adjacencies_for_provinces(game_dir: Path, target_pids, rgb_to_pid, pid_to_rgb):
+    """Exact 1:1 pixel adjacency scan on provinces.png using spatial clustering of bounding boxes."""
+    img = Image.open(game_dir / "map_data" / "provinces.png").convert("RGB")
+    w, h = img.size
+    target_rgbs = {pid_to_rgb[p] for p in target_pids if p in pid_to_rgb}
+    if not target_rgbs:
+        return collections.defaultdict(set)
+
+    # Pass 1: Coarse scan (step 8) to locate each province
+    pts_by_pid = collections.defaultdict(list)
+    pix = img.load()
+    for y in range(0, h, 8):
+        for x in range(0, w, 8):
+            c = pix[x, y]
+            if c in target_rgbs:
+                pts_by_pid[rgb_to_pid[c]].append((x, y))
+
+    # Build per-province padded boxes and merge overlapping/nearby boxes so distant regions stay fast
+    boxes = []
+    pad = 80
+    for pid, pts in pts_by_pid.items():
+        xs = [p[0] for p in pts]
+        ys = [p[1] for p in pts]
+        boxes.append([max(0, min(xs) - pad), max(0, min(ys) - pad), min(w, max(xs) + pad), min(h, max(ys) + pad)])
+
+    # Merge boxes that overlap or are within 160px
+    merged = True
+    while merged:
+        merged = False
+        new_boxes = []
+        used = [False] * len(boxes)
+        for i in range(len(boxes)):
+            if used[i]:
+                continue
+            bx = list(boxes[i])
+            used[i] = True
+            for j in range(i + 1, len(boxes)):
+                if used[j]:
+                    continue
+                b2 = boxes[j]
+                if not (bx[2] + 160 < b2[0] or b2[2] + 160 < bx[0] or bx[3] + 160 < b2[1] or b2[3] + 160 < bx[1]):
+                    bx[0] = min(bx[0], b2[0])
+                    bx[1] = min(bx[1], b2[1])
+                    bx[2] = max(bx[2], b2[2])
+                    bx[3] = max(bx[3], b2[3])
+                    used[j] = True
+                    merged = True
+            new_boxes.append(bx)
+        boxes = new_boxes
+
+    target_ints = {(r << 16) | (g << 8) | b: rgb_to_pid[(r, g, b)] for (r, g, b) in target_rgbs}
+    all_rgb_ints = {(r << 16) | (g << 8) | b: pid for (r, g, b), pid in rgb_to_pid.items()}
+    adj = collections.defaultdict(set)
+
+    for (x0, y0, x1, y1) in boxes:
+        crop = img.crop((x0, y0, x1, y1))
+        cw, ch = crop.size
+        raw = crop.tobytes()
+        row_stride = cw * 3
+        prev_row = None
+        for y in range(ch):
+            base = y * row_stride
+            row_bytes = raw[base : base + row_stride]
+            cur_row = [
+                (row_bytes[i] << 16) | (row_bytes[i + 1] << 8) | row_bytes[i + 2]
+                for i in range(0, row_stride, 3)
+            ]
+            for x in range(cw - 1):
+                a, b = cur_row[x], cur_row[x + 1]
+                if a != b:
+                    if a in target_ints:
+                        nb = all_rgb_ints.get(b)
+                        if nb is not None:
+                            adj[target_ints[a]].add(nb)
+                    if b in target_ints:
+                        na = all_rgb_ints.get(a)
+                        if na is not None:
+                            adj[target_ints[b]].add(na)
+            if prev_row is not None:
+                for x in range(cw):
+                    a, b = prev_row[x], cur_row[x]
+                    if a != b:
+                        if a in target_ints:
+                            nb = all_rgb_ints.get(b)
+                            if nb is not None:
+                                adj[target_ints[a]].add(nb)
+                        if b in target_ints:
+                            na = all_rgb_ints.get(a)
+                            if na is not None:
+                                adj[target_ints[b]].add(na)
+            prev_row = cur_row
+
+    with open(game_dir / "map_data" / "adjacencies.csv", encoding="utf-8-sig", errors="ignore") as f:
+        for ln in f:
+            parts = ln.strip().split(";")
+            if len(parts) >= 3 and parts[0].isdigit() and parts[1].isdigit():
+                a, b = int(parts[0]), int(parts[1])
+                if a in target_pids:
+                    adj[a].add(b)
+                if b in target_pids:
+                    adj[b].add(a)
+
+    return adj
+
+
+def load_province_history(game_dir: Path, target_pids, start_date):
+    prov_hist = {}
+    for p in (game_dir / "history" / "provinces").glob("*.txt"):
+        items = parse_file(p)
+        for k, _, v in items:
+            if not (isinstance(k, str) and k.isdigit() and isinstance(v, list)):
+                continue
+            pid = int(k)
+            if pid not in target_pids:
+                continue
+            state = {
+                "culture": None,
+                "rite": None,
+                "religion": None,
+                "holding": "none",
+                "province_size": 1,
+                "special_district_slot": None,
+                "special_building_slot": None,
+                "districts": [],
+                "trade_post": False,
+            }
+            date_blocks = []
+
+            def apply_block(blk):
+                for sk, _, sv in blk:
+                    if sk == "culture" and isinstance(sv, str):
+                        state["culture"] = sv
+                    elif sk == "rite" and isinstance(sv, str):
+                        state["rite"] = sv
+                    elif sk == "religion" and isinstance(sv, str):
+                        state["religion"] = sv
+                    elif sk == "holding" and isinstance(sv, str):
+                        state["holding"] = sv
+                    elif sk == "province_size" and isinstance(sv, str):
+                        try:
+                            state["province_size"] = int(sv)
+                        except Exception:
+                            pass
+                    elif sk == "special_district_slot" and isinstance(sv, str):
+                        state["special_district_slot"] = sv
+                    elif sk == "special_building_slot" and isinstance(sv, str):
+                        state["special_building_slot"] = sv
+                    elif sk == "trade_post":
+                        state["trade_post"] = True
+                    elif sk == "districts" and isinstance(sv, list):
+                        dists = []
+                        for dk, _, dv in sv:
+                            if dk == "district" and isinstance(dv, list):
+                                dt, lvl, bldgs = None, 1, []
+                                for ddk, _, ddv in dv:
+                                    if ddk == "type" and isinstance(ddv, str):
+                                        dt = ddv
+                                    elif ddk == "level" and isinstance(ddv, str) and ddv.isdigit():
+                                        lvl = int(ddv)
+                                    elif ddk == "buildings" and isinstance(ddv, list):
+                                        bldgs = [x for _, _, x in ddv if isinstance(x, str)]
+                                if dt:
+                                    dists.append({"type": dt, "level": lvl, "buildings": bldgs})
+                        state["districts"] = dists
+
+            for sk, _, sv in v:
+                d = parse_date_key(sk) if isinstance(sk, str) else None
+                if d is not None and isinstance(sv, list):
+                    if d <= start_date:
+                        date_blocks.append((d, sv))
+                else:
+                    apply_block([(sk, None, sv)])
+            date_blocks.sort(key=lambda x: x[0])
+            for _, blk in date_blocks:
+                apply_block(blk)
+            prov_hist[pid] = state
+    return prov_hist
+
+
+def load_title_history(game_dir: Path, target_titles, start_date):
+    hist = {}
+    for p in (game_dir / "history" / "titles").rglob("*.txt"):
+        items = parse_file(p)
+        for k, _, v in items:
+            if k not in target_titles or not isinstance(v, list):
+                continue
+            state = {"prosperity": 0, "holder": None, "liege": None, "government": None}
+            date_blocks = []
+            for sk, _, sv in v:
+                d = parse_date_key(sk) if isinstance(sk, str) else None
+                if d is not None and isinstance(sv, list) and d <= start_date:
+                    date_blocks.append((d, sv))
+            date_blocks.sort(key=lambda x: x[0])
+            for _, blk in date_blocks:
+                for sk, _, sv in blk:
+                    if sk == "change_prosperity_level" and isinstance(sv, str):
+                        try:
+                            state["prosperity"] = int(sv)
+                        except Exception:
+                            pass
+                    elif sk == "holder" and isinstance(sv, str):
+                        state["holder"] = sv
+                    elif sk == "liege" and isinstance(sv, str):
+                        state["liege"] = sv
+                    elif sk == "government" and isinstance(sv, str):
+                        state["government"] = sv
+            hist[k] = state
+    return hist
+
+
+def load_game_start_modifiers(game_dir: Path):
+    county_mods = collections.defaultdict(list)
+    barony_special_slots = collections.defaultdict(list)
+    gs = (game_dir / "common" / "on_action" / "game_start.txt").read_text(encoding="utf-8-sig", errors="ignore")
+    for m in re.finditer(r"title:(c_[a-zA-Z0-9_\-]+)\s*=\s*\{\s*add_county_modifier\s*=\s*([a-zA-Z0-9_]+)", gs):
+        county_mods[m.group(1)].append(m.group(2))
+    for m in re.finditer(r"title:(b_[a-zA-Z0-9_\-]+)\.title_province\s*=\s*\{[^}]*add_special_district_slot\s*=\s*([a-zA-Z0-9_]+)", gs):
+        barony_special_slots[m.group(1)].append(m.group(2))
+    for m in re.finditer(r"province:(\d+)\s*=\s*\{[^}]*add_special_district_slot\s*=\s*([a-zA-Z0-9_]+)", gs):
+        barony_special_slots[int(m.group(1))].append(m.group(2))
+
+    mod_defs = {}
+    for p in (game_dir / "common" / "modifiers").rglob("*.txt"):
+        for k, _, v in parse_file(p):
+            if isinstance(k, str) and isinstance(v, list):
+                eff = {}
+                for sk, _, sv in v:
+                    if isinstance(sk, str) and isinstance(sv, str) and sk != "icon":
+                        eff[sk] = sv
+                mod_defs[k] = eff
+    return county_mods, mod_defs, barony_special_slots
+
+
+def load_holy_sites(game_dir: Path):
+    county_hs = collections.defaultdict(list)
+    hs_defs = {}
+    for p in (game_dir / "common" / "religion" / "holy_site_types").glob("*.txt"):
+        for k, _, v in parse_file(p):
+            if not isinstance(k, str) or not isinstance(v, list):
+                continue
+            c = None
+            mods = {}
+            for sk, _, sv in v:
+                if sk == "county" and isinstance(sv, str):
+                    c = sv
+                elif sk in ("character_modifier", "faith_character_modifier", "county_holder_character_modifier", "county_modifier") and isinstance(sv, list):
+                    for mk, _, mv in sv:
+                        if isinstance(mk, str) and isinstance(mv, str) and mk != "name":
+                            mods[f"{sk}:{mk}"] = mv
+            if c:
+                hs_defs[k] = {"id": k, "county": c, "mods": mods, "faiths": []}
+                county_hs[c].append(hs_defs[k])
+
+    for sub in ("faith_types", "rite_types", "religion_types"):
+        d = game_dir / "common" / "religion" / sub
+        if not d.exists():
+            continue
+        for p in d.glob("*.txt"):
+            for k, _, v in parse_file(p):
+                if not isinstance(k, str) or not isinstance(v, list):
+                    continue
+                for sk, _, sv in v:
+                    if sk in ("holy_sites", "eminent_holy_sites") and isinstance(sv, list):
+                        for _, _, hsid in sv:
+                            if hsid in hs_defs and k not in hs_defs[hsid]["faiths"]:
+                                hs_defs[hsid]["faiths"].append(k)
+    return county_hs
+
+
+def load_culture_trade_info(game_dir: Path, loc: dict):
+    trad_mods = {}
+    for p in (game_dir / "common" / "culture" / "traditions").glob("*.txt"):
+        txt = p.read_text(encoding="utf-8-sig", errors="ignore")
+        for m in re.finditer(r"^(tradition_[a-z0-9_]+)\s*=\s*\{(.*?)^\}", txt, re.M | re.S):
+            tmods = re.findall(r"(trade_[a-z0-9_]+)\s*=\s*([^\s}]+)", m.group(2))
+            if tmods:
+                trad_mods[m.group(1)] = [f"{k}={v}" for k, v in tmods]
+
+    cult_info = {}
+    for p in (game_dir / "common" / "culture" / "cultures").glob("*.txt"):
+        txt = p.read_text(encoding="utf-8-sig", errors="ignore")
+        for m in re.finditer(r"^([a-z0-9_]+)\s*=\s*\{(.*?)^\}", txt, re.M | re.S):
+            cname, body = m.group(1), m.group(2)
+            trads = re.findall(r"tradition_[a-z0-9_]+", body)
+            if trads:
+                t_hits = {T(tr + "_name", loc, T(tr, loc)): trad_mods[tr] for tr in trads if tr in trad_mods}
+                cult_info[cname] = {"zh": T(cname, loc), "trade_traditions": t_hits}
+    return cult_info
+
+
+def load_trade_system(game_dir: Path):
+    county_goods = collections.defaultdict(list)
+    for k, _, v in parse_file(game_dir / "common" / "trade" / "county_potential_trade_goods" / "county_potential_trade_goods.txt"):
+        if isinstance(k, str) and isinstance(v, list):
+            for sk, _, sv in v:
+                if sk == "counties" and isinstance(sv, list):
+                    for _, _, c in sv:
+                        if isinstance(c, str):
+                            county_goods[c].append(k)
+
+    need_cats = {}
+    good_to_cat = {}
+    for k, _, v in parse_file(game_dir / "common" / "trade" / "trade_good_categories" / "01_need_type_trade_good_categories.txt"):
+        if isinstance(k, str) and isinstance(v, list):
+            for sk, _, sv in v:
+                if sk == "trade_goods" and isinstance(sv, list):
+                    goods = [x for _, _, x in sv if isinstance(x, str)]
+                    need_cats[k] = goods
+                    for g in goods:
+                        good_to_cat[g] = k
+
+    good_price = {}
+    basic_goods_live = set()
+    for k, _, v in parse_file(game_dir / "common" / "trade" / "trade_good_types" / "basic_trade_goods.txt"):
+        if isinstance(k, str) and isinstance(v, list):
+            for sk, _, sv in v:
+                if sk == "base_price":
+                    try:
+                        good_price[k] = float(sv)
+                    except Exception:
+                        pass
+                elif sk == "is_basic" and sv == "yes":
+                    basic_goods_live.add(k)
+
+    # Dynamically sync BASIC_CATEGORIES from live is_basic = yes flags in basic_trade_goods.txt
+    if basic_goods_live:
+        live_basic_cats = sorted({good_to_cat[g] for g in basic_goods_live if g in good_to_cat})
+        if live_basic_cats:
+            BASIC_CATEGORIES[:] = live_basic_cats
+
+    # Dynamically sync VILLAGE_FREERIDE_OUTPUT_LV5 from 00_resource_building_values.txt
+    rbv_p = game_dir / "common" / "script_values" / "00_resource_building_values.txt"
+    if rbv_p.exists():
+        rbv_txt = rbv_p.read_text(encoding="utf-8-sig", errors="ignore")
+        rbv = {m.group(1): int(float(m.group(2))) for m in re.finditer(r"^([a-zA-Z0-9_]+)\s*=\s*([\d.]+)", rbv_txt, re.M)}
+        r5 = rbv.get("tier_5_rural_resource", 75)
+        m5 = rbv.get("mine_pit_mine_5", 50)
+        i5 = rbv.get("iron_mine_pit_mine_5", 25)
+        c5 = rbv.get("copper_mine_pit_mine_5", 25)
+        p5 = rbv.get("precious_mine_pit_mine_5", 10)
+        for g in ("trade_good_grain", "trade_good_millet", "trade_good_rice", "trade_good_cotton", "trade_good_hemp", "trade_good_flax",
+                  "trade_good_sugar", "trade_good_spices", "trade_good_fruit", "trade_good_wine", "trade_good_incense", "trade_good_tea",
+                  "trade_good_cattle", "trade_good_wool", "trade_good_horses", "trade_good_wood", "trade_good_honey", "trade_good_stone"):
+            VILLAGE_FREERIDE_OUTPUT_LV5[g] = r5
+        VILLAGE_FREERIDE_OUTPUT_LV5["trade_good_salt"] = m5
+        VILLAGE_FREERIDE_OUTPUT_LV5["trade_good_alum"] = m5
+        VILLAGE_FREERIDE_OUTPUT_LV5["trade_good_iron"] = i5
+        VILLAGE_FREERIDE_OUTPUT_LV5["trade_good_copper"] = c5
+        for g in ("trade_good_gold", "trade_good_silver", "trade_good_gems", "trade_good_jade"):
+            VILLAGE_FREERIDE_OUTPUT_LV5[g] = p5
+
+    bldg_prod = collections.defaultdict(set)
+    for p in list((game_dir / "common" / "buildings" / "resource_district_buildings").glob("*.txt")) + [game_dir / "common" / "buildings" / "regular_primary_buildings.txt"]:
+        txt = p.read_text(encoding="utf-8-sig", errors="ignore")
+        for m in re.finditer(r"^([a-z0-9_]+)\s*=\s*\{(.*?)^\}", txt, re.M | re.S):
+            bname, bbody = m.group(1), m.group(2)
+            prods = set(re.findall(r"(trade_good_[a-z0-9_]+)_production_add", bbody))
+            if prods:
+                bldg_prod[bname] |= prods
+
+    rd_txt = (game_dir / "common" / "districts" / "resource_districts.txt").read_text(encoding="utf-8-sig", errors="ignore")
+    res_districts = {}
+    for m in re.finditer(r"^([a-z0-9_]+_district)\s*=\s*\{(.*?)^\}", rd_txt, re.M | re.S):
+        dname, dbody = m.group(1), m.group(2)
+        pots = re.findall(r"has_potential_for_trade_good\s*=\s*trade_good_type:(trade_good_[a-z0-9_]+)", dbody)
+        pb_m = re.search(r"primary_building\s*=\s*(\w+)", dbody)
+        pb = pb_m.group(1) if pb_m else None
+        bldgs_m = re.search(r"buildings\s*=\s*\{(.*?)\}", dbody, re.S)
+        main_bldgs = []
+        if bldgs_m:
+            bsec = bldgs_m.group(1)
+            if "#Minor Resource Buildings" in bsec:
+                bsec = bsec.split("#Minor Resource Buildings")[0]
+            for ln in bsec.splitlines():
+                ln = ln.split("#")[0].strip()
+                if ln:
+                    main_bldgs.append(ln)
+        primary_out = set(bldg_prod.get(pb, set())) if pb else set()
+        proc_out = set()
+        for b in main_bldgs:
+            # Exclude region/culture-locked shared buildings by default
+            if b.startswith(("naphta_pit", "lacquerware_workshop", "wanua_", "monsoon_")):
+                continue
+            proc_out |= bldg_prod.get(b, set())
+        res_districts[dname] = {
+            "potentials": pots,
+            "primary_building": pb,
+            "primary_out": primary_out,
+            "main_buildings_out": proc_out,
+        }
+
+    return county_goods, need_cats, good_to_cat, good_price, res_districts
+
+
+def load_special_building_summaries(game_dir: Path):
+    dist_to_pb = {}
+    for fn in ("special_districts.txt", "special_mines_districts.txt", "other_special_districts.txt", "great_districts.txt", "entrepot_districts.txt"):
+        p = game_dir / "common" / "districts" / fn
+        if not p.exists():
+            continue
+        for k, _, v in parse_file(p):
+            if isinstance(k, str) and isinstance(v, list):
+                for sk, _, sv in v:
+                    if sk == "primary_building" and isinstance(sv, str):
+                        dist_to_pb[k] = sv
+
+    bldg_mods = {}
+    for p in (game_dir / "common" / "buildings" / "special_buildings").glob("*.txt"):
+        for k, _, v in parse_file(p):
+            if not isinstance(k, str) or not isinstance(v, list):
+                continue
+            mods = {}
+            for sk, _, sv in v:
+                if sk in ("province_modifier", "county_modifier", "character_modifier", "county_holder_character_modifier") and isinstance(sv, list):
+                    for mk, _, mv in sv:
+                        if isinstance(mk, str) and isinstance(mv, str):
+                            mods[mk] = mv
+            bldg_mods[k] = mods
+    return dist_to_pb, bldg_mods
+
+
+def get_county_district_options(c_goods, res_districts, good_to_cat, cap_ter_info):
+    c_set = set(c_goods)
+    g_mults = cap_ter_info.get("good_prod_mult", {})
+    c_mults = cap_ter_info.get("cat_prod_mult", {})
+    options = []
+    for dname, info in res_districts.items():
+        matched_pots = [g for g in info["potentials"] if g in c_set]
+        if not matched_pots:
+            continue
+        if dname == "mine_district":
+            prim = set(matched_pots)
+            proc = set()
+            if prim & {"trade_good_gold", "trade_good_silver", "trade_good_gems", "trade_good_jade"}:
+                proc.add("trade_good_jewelry")
+            if "trade_good_alum" in prim:
+                proc.add("trade_good_medicaments")
+        else:
+            prim = set(matched_pots) | set(info["primary_out"])
+            proc = set(info["main_buildings_out"]) - prim
+        all_g = prim | proc
+        all_cats = {good_to_cat[g] for g in all_g if g in good_to_cat}
+        basic_cats = all_cats & set(BASIC_CATEGORIES)
+        low_margin_cats = all_cats & set(NON_BASIC_LOW_MARGIN_CATEGORIES)
+        terrain_bonus = sum(g_mults.get(g, 0.0) + c_mults.get(good_to_cat.get(g, ""), 0.0) for g in prim)
+        rare_bonus = sum(0.05 for g in prim if g in RARE_HIGH_VALUE_GOODS)
+        options.append({
+            "district": dname,
+            "primary_goods": sorted(prim),
+            "processed_goods": sorted(proc),
+            "all_cats": all_cats,
+            "basic_cats": basic_cats,
+            "low_margin_cats": low_margin_cats,
+            "terrain_bonus": terrain_bonus,
+            "rare_bonus": rare_bonus,
+        })
+    return options
+
+
+def optimize_duchy_market(duchy_counties_data, good_to_cat, good_price, start_year=1066):
+    # Era-realistic sub-building tier for the opening generation (867=Lv1, 1066=Lv2, 1178+=Lv3)
+    start_village_lv = 1 if start_year < 1000 else (2 if start_year < 1150 else 3)
+    start_village_scale = start_village_lv / 5.0
+    n = len(duchy_counties_data)
+    opts_per_c = [cd["district_options"] for cd in duchy_counties_data]
+
+    # Source-verified CK3 1.21 objective:
+    # 1. Maximize distinct Basic categories (8 is_basic, including 50/50 cereals+meat food)
+    # 2. Maximize distinct Non-basic Low-margin blind spots (4: comforts/fabrics/clothes/books; Distribution Routes CANNOT carry!)
+    # 3. Maximize distinct total need categories (20)
+    # 4. Always match special mine slots (gold/silver/salt mines)
+    # 5. Prefer distinct non-redundant goods, terrain-boosted single providers, and high-value exportables
+    best_score = (-1, -1, -1, -1, -1.0)
+    best_assign = [None] * n
+    cur_assign = [None] * n
+
+    special_mine_flags = [any("mine" in s["slot"] for s in cd["special_slots"]) for cd in duchy_counties_data]
+
+    suffix_low = [set() for _ in range(n + 1)]
+    suffix_basic = [set() for _ in range(n + 1)]
+    suffix_all = [set() for _ in range(n + 1)]
+    suffix_mines = [0] * (n + 1)
+    for i in range(n - 1, -1, -1):
+        sl = set(suffix_low[i + 1])
+        sb = set(suffix_basic[i + 1])
+        sa = set(suffix_all[i + 1])
+        for opt in opts_per_c[i]:
+            sl |= opt["low_margin_cats"]
+            sb |= opt["basic_cats"]
+            sa |= opt["all_cats"]
+        suffix_low[i] = sl
+        suffix_basic[i] = sb
+        suffix_all[i] = sa
+        suffix_mines[i] = suffix_mines[i + 1] + (1 if special_mine_flags[i] else 0)
+
+    nodes_visited = 0
+    NODE_CAP = 250000
+
+    def dfs(idx, cur_low, cur_basic, cur_all, cur_mines, cur_goods, cur_val):
+        nonlocal best_score, best_assign, nodes_visited
+        nodes_visited += 1
+        if nodes_visited > NODE_CAP:
+            return
+        if idx == n:
+            sc = (len(cur_basic), len(cur_low), len(cur_all), cur_mines, round(cur_val, 4))
+            if sc > best_score:
+                best_score = sc
+                best_assign = list(cur_assign)
+            return
+
+        max_b = len(cur_basic | suffix_basic[idx])
+        if max_b < best_score[0]:
+            return
+        if max_b == best_score[0]:
+            max_l = len(cur_low | suffix_low[idx])
+            if max_l < best_score[1]:
+                return
+            if max_l == best_score[1]:
+                max_a = len(cur_all | suffix_all[idx])
+                if max_a < best_score[2]:
+                    return
+                if max_a == best_score[2] and cur_mines + suffix_mines[idx] < best_score[3]:
+                    return
+
+        opts = opts_per_c[idx]
+        if not opts:
+            cur_assign[idx] = None
+            dfs(idx + 1, cur_low, cur_basic, cur_all, cur_mines, cur_goods, cur_val)
+            return
+
+        has_special_mine = special_mine_flags[idx]
+
+        def opt_val(o):
+            prim_set = set(o["primary_goods"])
+            new_g = prim_set - cur_goods
+            dup_g = prim_set & cur_goods
+            # Avoid duplicating basic low-value surplus; reward distinct goods, high-value exports & terrain synergy
+            v = sum(good_price.get(g, 0.03) + (0.04 if g in RARE_HIGH_VALUE_GOODS else 0.02) for g in new_g)
+            v += sum(good_price.get(g, 0.03) * (0.65 if g in RARE_HIGH_VALUE_GOODS else 0.1) for g in dup_g)
+            v += o["terrain_bonus"] * 0.12
+            return v
+
+        scored_opts = sorted(
+            opts,
+            key=lambda o: (
+                1 if (has_special_mine and o["district"] == "mine_district") else 0,
+                len(o["basic_cats"] - cur_basic),
+                len(o["low_margin_cats"] - cur_low),
+                len(o["all_cats"] - cur_all),
+                opt_val(o),
+            ),
+            reverse=True,
+        )
+        for opt in scored_opts:
+            cur_assign[idx] = opt
+            mine_hit = 1 if (has_special_mine and opt["district"] == "mine_district") else 0
+            dfs(
+                idx + 1,
+                cur_low | opt["low_margin_cats"],
+                cur_basic | opt["basic_cats"],
+                cur_all | opt["all_cats"],
+                cur_mines + mine_hit,
+                cur_goods | set(opt["primary_goods"]),
+                cur_val + opt_val(opt),
+            )
+
+    dfs(0, set(), set(), set(), 0, set(), 0.0)
+
+    potential_basic = set()
+    potential_low = set()
+    potential_all = set()
+    village_freeride_cats = set()
+    village_freeride_goods = collections.defaultdict(int)
+    for cd in duchy_counties_data:
+        sub_baronies = max(0, cd["barony_count"] - 1)
+        for g in cd["potential_goods"]:
+            if sub_baronies > 0 and g in VILLAGE_FREERIDE_OUTPUT_LV5:
+                village_freeride_goods[g] += VILLAGE_FREERIDE_OUTPUT_LV5[g] * sub_baronies
+                if g in good_to_cat:
+                    village_freeride_cats.add(good_to_cat[g])
+                if g in ("trade_good_cattle", "trade_good_wool"):
+                    village_freeride_goods["trade_good_cheese"] += 30 * sub_baronies
+                    village_freeride_cats.add("trade_category_comforts")
+            if g in good_to_cat:
+                cat = good_to_cat[g]
+                potential_all.add(cat)
+                if cat in BASIC_CATEGORIES:
+                    potential_basic.add(cat)
+                if cat in NON_BASIC_LOW_MARGIN_CATEGORIES:
+                    potential_low.add(cat)
+        for opt in cd["district_options"]:
+            potential_all |= opt["all_cats"]
+            potential_basic |= opt["basic_cats"]
+            potential_low |= opt["low_margin_cats"]
+
+    good_providers = collections.defaultdict(list)
+    for cd in duchy_counties_data:
+        for g in cd["potential_goods"]:
+            good_providers[g].append(cd["id"])
+
+    conflicts = []
+    for i, cd in enumerate(duchy_counties_data):
+        chosen = best_assign[i]
+        chosen_goods = set(chosen["primary_goods"]) if chosen else set()
+        dropped_unique = [g for g in cd["potential_goods"] if g not in chosen_goods and len(good_providers[g]) == 1]
+        if dropped_unique and chosen:
+            sub_b = max(0, cd["barony_count"] - 1)
+            freeride_notes = {
+                g: (
+                    max(1, int(round(VILLAGE_FREERIDE_OUTPUT_LV5[g] * start_village_scale))) * sub_b,
+                    VILLAGE_FREERIDE_OUTPUT_LV5[g] * sub_b,
+                    start_village_lv,
+                )
+                for g in dropped_unique
+                if sub_b > 0 and g in VILLAGE_FREERIDE_OUTPUT_LV5
+            }
+            conflicts.append({
+                "county": cd["id"],
+                "chosen_district": chosen["district"],
+                "chosen_primary": chosen["primary_goods"],
+                "dropped_unique_goods": dropped_unique,
+                "village_freeride_lv5": freeride_notes,
+            })
+
+    covered_low = set()
+    covered_basic = set()
+    covered_all = set()
+    for opt in best_assign:
+        if opt:
+            covered_low |= opt["low_margin_cats"]
+            covered_basic |= opt["basic_cats"]
+            covered_all |= opt["all_cats"]
+
+    covered_high = covered_all & set(NON_BASIC_HIGH_VALUE_CATEGORIES)
+    # Food 50/50 check (primary assignment + village freeride awareness)
+    has_cereals_main = "trade_category_cereals" in covered_basic
+    has_meat_main = "trade_category_meat" in covered_basic
+    has_cereals_any = has_cereals_main or ("trade_category_cereals" in village_freeride_cats)
+    has_meat_any = has_meat_main or ("trade_category_meat" in village_freeride_cats) or ("trade_good_cattle" in village_freeride_goods)
+    if has_cereals_main and has_meat_main:
+        food_status = "主区双全(谷+肉鱼)"
+    elif has_cereals_any and has_meat_any:
+        miss_m = "肉鱼靠村庄/屠宰" if not has_meat_main else "谷物靠村庄"
+        food_status = f"双全({miss_m})"
+    elif has_cereals_any:
+        food_status = "缺肉鱼!(50%食物断档)"
+    elif has_meat_any:
+        food_status = "缺谷物!(50%食物断档)"
+    else:
+        food_status = "谷+肉鱼双缺!"
+
+    return {
+        "food_status": food_status,
+        "best_low_margin_count": len(covered_low),
+        "missing_low_margin_cats": [c for c in NON_BASIC_LOW_MARGIN_CATEGORIES if c not in covered_low],
+        "village_covered_low_margin": sorted((village_freeride_cats & set(NON_BASIC_LOW_MARGIN_CATEGORIES)) - covered_low),
+        "potential_low_margin_count": len(potential_low),
+        "best_high_value_count": len(covered_high),
+        "missing_high_value_cats": [c for c in NON_BASIC_HIGH_VALUE_CATEGORIES if c not in covered_high],
+        "best_basic_count": len(covered_basic),
+        "best_basic_cats": sorted(covered_basic),
+        "missing_basic_cats": [c for c in BASIC_CATEGORIES if c not in covered_basic],
+        "potential_basic_count": len(potential_basic),
+        "potential_missing_basic": [c for c in BASIC_CATEGORIES if c not in potential_basic],
+        "best_all_count": len(covered_all),
+        "best_all_cats": sorted(covered_all),
+        "potential_all_count": len(potential_all),
+        "assignment": [
+            {
+                "county": duchy_counties_data[i]["id"],
+                "district": best_assign[i]["district"] if best_assign[i] else None,
+                "primary": best_assign[i]["primary_goods"] if best_assign[i] else [],
+                "processed": best_assign[i]["processed_goods"] if best_assign[i] else [],
+            }
+            for i in range(n)
+        ],
+        "conflicts": conflicts,
+    }
+
+
+def resolve_target_duchies(targets, regions, empires, kingdoms, duchies, counties, raw_regions, resolve_region_duchies, loc):
+    selected = []
+
+    def add_duchy(d):
+        if d in duchies and duchies[d]["counties"] and d not in selected:
+            selected.append(d)
+
+    for reg in regions:
+        if reg in raw_regions:
+            for d in resolve_region_duchies(reg):
+                add_duchy(d)
+        else:
+            print(f"[WARN] Geographical region not found: {reg}", file=sys.stderr)
+
+    for t in targets:
+        if t in empires:
+            for k in empires[t]["kingdoms"]:
+                for d in kingdoms[k]["duchies"]:
+                    add_duchy(d)
+        elif t in kingdoms:
+            for d in kingdoms[t]["duchies"]:
+                add_duchy(d)
+        elif t in duchies:
+            add_duchy(t)
+        elif t in counties and counties[t]["duchy"]:
+            add_duchy(counties[t]["duchy"])
+        else:
+            # Fuzzy search by Chinese / English name across kingdoms -> duchies -> empires
+            tl = t.lower()
+            matched = []
+            for pool_name, pool in (("kingdom", kingdoms), ("duchy", duchies), ("empire", empires)):
+                exact = [tid for tid in pool if T(tid, loc).lower() == tl or tid.lower() == tl]
+                if exact:
+                    matched = [(pool_name, tid) for tid in exact]
+                    break
+            if not matched:
+                for pool_name, pool in (("kingdom", kingdoms), ("duchy", duchies), ("empire", empires)):
+                    part = [tid for tid in pool if tl in T(tid, loc).lower() or tl in tid.lower()]
+                    if part:
+                        matched = [(pool_name, tid) for tid in part[:5]]
+                        break
+            if not matched:
+                print(f"[WARN] Target not matched: {t}", file=sys.stderr)
+            else:
+                for pool_name, tid in matched:
+                    print(f"[INFO] Resolved '{t}' -> {tid} ({T(tid, loc)})", file=sys.stderr)
+                    if pool_name == "empire":
+                        for k in empires[tid]["kingdoms"]:
+                            for d in kingdoms[k]["duchies"]:
+                                add_duchy(d)
+                    elif pool_name == "kingdom":
+                        for d in kingdoms[tid]["duchies"]:
+                            add_duchy(d)
+                    elif pool_name == "duchy":
+                        add_duchy(tid)
+    return selected
+
+
+def run_analysis(game_dir: Path, selected_duchies, start_date, port_mode="all", include_neighbors=False):
+    loc = load_localization(game_dir)
+    empires, kingdoms, duchies, counties, baronies, prov_to_barony = load_landed_titles(game_dir)
+    prov_terrain, default_land, terrains, winter_bias = load_province_terrain_and_types(game_dir)
+    (
+        rgb_to_pid, pid_to_rgb, pid_to_name, sea_zones, river_provinces, lakes,
+        climate, entrepot_counties, entrepot_provinces, county_disasters, prov_roads,
+    ) = load_map_metadata(game_dir)
+    county_goods, need_cats, good_to_cat, good_price, res_districts = load_trade_system(game_dir)
+    county_mods, mod_defs, barony_gs_special = load_game_start_modifiers(game_dir)
+    county_hs = load_holy_sites(game_dir)
+    dist_to_pb, bldg_mods = load_special_building_summaries(game_dir)
+    cult_info = load_culture_trade_info(game_dir, loc)
+
+    def collect_pids(d_list):
+        pids = set()
+        for d in d_list:
+            for c in duchies[d]["counties"]:
+                for b in counties[c]["baronies"]:
+                    if baronies[b]["province"] is not None:
+                        pids.add(baronies[b]["province"])
+        return pids
+
+    target_pids = collect_pids(selected_duchies)
+    adj = compute_adjacencies_for_provinces(game_dir, target_pids, rgb_to_pid, pid_to_rgb)
+
+    if include_neighbors:
+        extra_duchies = []
+        for pid in list(target_pids):
+            for npid in adj.get(pid, set()):
+                nb = prov_to_barony.get(npid)
+                if nb:
+                    nd = baronies[nb]["duchy"]
+                    if nd and nd not in selected_duchies and nd not in extra_duchies and duchies[nd]["counties"]:
+                        extra_duchies.append(nd)
+        if extra_duchies:
+            selected_duchies = list(selected_duchies) + extra_duchies
+            target_pids = collect_pids(selected_duchies)
+            adj = compute_adjacencies_for_provinces(game_dir, target_pids, rgb_to_pid, pid_to_rgb)
+
+    target_titles = set(selected_duchies)
+    for d in selected_duchies:
+        if duchies[d]["kingdom"]:
+            target_titles.add(duchies[d]["kingdom"])
+        target_titles.update(duchies[d]["counties"])
+
+    prov_hist = load_province_history(game_dir, target_pids, start_date)
+    title_hist = load_title_history(game_dir, target_titles, start_date)
+
+    results = []
+    seen_cultures = set()
+    for d_id in selected_duchies:
+        d_info = duchies[d_id]
+        c_list = d_info["counties"]
+        duchy_counties_data = []
+        neighbor_duchies = set()
+
+        for c_id in c_list:
+            c_info = counties[c_id]
+            cap_b = c_info["capital_barony"]
+            cap_pid = baronies[cap_b]["province"] if cap_b else None
+            cap_adj = adj.get(cap_pid, set()) if cap_pid else set()
+            cap_coastal = bool(cap_adj & sea_zones)
+            cap_river_pids = sorted(cap_adj & river_provinces)
+            cap_river = bool(cap_river_pids)
+            cap_port_ok = cap_coastal if port_mode == "sea-only" else (cap_coastal or cap_river)
+
+            b_details = []
+            special_slots = []
+            holding_counts = collections.Counter()
+            terrain_counts = collections.Counter()
+            county_neighbor_counties = set()
+            county_roads = set()
+
+            for b_id in c_info["baronies"]:
+                pid = baronies[b_id]["province"]
+                ph = prov_hist.get(pid, {})
+                ter = prov_terrain.get(pid, default_land)
+                terrain_counts[ter] += 1
+                holding_counts[ph.get("holding", "none")] += 1
+
+                slot_candidates = []
+                if ph.get("special_district_slot"):
+                    slot_candidates.append(ph["special_district_slot"])
+                if ph.get("special_building_slot"):
+                    slot_candidates.append(ph["special_building_slot"])
+                slot_candidates.extend(barony_gs_special.get(b_id, []))
+                slot_candidates.extend(barony_gs_special.get(pid, []))
+                for s_slot in slot_candidates:
+                    pb = dist_to_pb.get(s_slot, s_slot)
+                    if not any(x["slot"] == s_slot and x["barony"] == b_id for x in special_slots):
+                        special_slots.append({
+                            "barony": b_id,
+                            "barony_zh": T(b_id, loc),
+                            "slot": s_slot,
+                            "slot_zh": T(s_slot, loc, T(pb, loc)),
+                            "mods": bldg_mods.get(pb, {}),
+                        })
+                for dd in ph.get("districts", []):
+                    dt = dd["type"]
+                    if dt in dist_to_pb:
+                        pb = dist_to_pb[dt]
+                        if not any(x["slot"] == dt and x["barony"] == b_id for x in special_slots):
+                            special_slots.append({
+                                "barony": b_id,
+                                "barony_zh": T(b_id, loc),
+                                "slot": dt,
+                                "slot_zh": T(dt, loc, T(pb, loc)),
+                                "built_level": dd["level"],
+                                "mods": bldg_mods.get(pb, {}),
+                            })
+
+                b_adj = adj.get(pid, set())
+                b_coastal = bool(b_adj & sea_zones)
+                b_river = bool(b_adj & river_provinces)
+                b_port_ok = b_coastal if port_mode == "sea-only" else (b_coastal or b_river)
+
+                for npid in b_adj:
+                    nb = prov_to_barony.get(npid)
+                    if nb:
+                        nc = baronies[nb]["county"]
+                        nd = baronies[nb]["duchy"]
+                        if nc and nc != c_id:
+                            county_neighbor_counties.add(nc)
+                        if nd and nd != d_id:
+                            neighbor_duchies.add(nd)
+
+                for rname, rtier, is_sea in prov_roads.get(pid, []):
+                    if not is_sea:
+                        county_roads.add((rname, rtier))
+
+                b_details.append({
+                    "id": b_id,
+                    "zh": T(b_id, loc),
+                    "pid": pid,
+                    "is_capital": b_id == cap_b,
+                    "terrain": ter,
+                    "terrain_zh": T(ter, loc),
+                    "holding": ph.get("holding", "none"),
+                    "province_size": ph.get("province_size", 1),
+                    "trade_post": ph.get("trade_post", False),
+                    "entrepot_prov": pid in entrepot_provinces,
+                    "is_coastal": b_coastal,
+                    "is_river": b_river,
+                    "port_ok": b_port_ok,
+                })
+
+            cap_ter = prov_terrain.get(cap_pid, default_land)
+            cap_ter_info = terrains.get(cap_ter, {})
+            cap_ph = prov_hist.get(cap_pid, {})
+            if cap_ph.get("culture"):
+                seen_cultures.add(cap_ph["culture"])
+            c_th = title_hist.get(c_id, {})
+            c_goods = county_goods.get(c_id, [])
+            c_opts = get_county_district_options(c_goods, res_districts, good_to_cat, cap_ter_info)
+
+            # Annotate potential goods with capital terrain production modifier (e.g., 亚麻(+50%))
+            g_mults = cap_ter_info.get("good_prod_mult", {})
+            c_mults = cap_ter_info.get("cat_prod_mult", {})
+            goods_annotated = []
+            for g in c_goods:
+                gm = g_mults.get(g, 0.0) + c_mults.get(good_to_cat.get(g, ""), 0.0)
+                if gm != 0.0:
+                    goods_annotated.append(f"{T(g, loc)}({gm:+.0%})")
+                else:
+                    goods_annotated.append(T(g, loc))
+
+            mods_list = [{"id": mk, "zh": T(mk, loc), "effects": mod_defs.get(mk, {})} for mk in county_mods.get(c_id, [])]
+            hs_list = [
+                {
+                    "id": hs["id"],
+                    "zh": T("holy_site_" + hs["id"] + "_name", loc, T(hs["id"], loc)),
+                    "faiths": [T(f, loc) for f in hs["faiths"][:6]],
+                    "mods": hs["mods"],
+                }
+                for hs in county_hs.get(c_id, [])
+            ]
+
+            duchy_counties_data.append({
+                "id": c_id,
+                "zh": T(c_id, loc),
+                "is_duchy_capital": (d_info["capital"] == c_id),
+                "barony_count": len(c_info["baronies"]),
+                "holdings": dict(holding_counts),
+                "capital_barony": cap_b,
+                "capital_barony_zh": T(cap_b, loc) if cap_b else "",
+                "capital_pid": cap_pid,
+                "capital_terrain": cap_ter,
+                "capital_terrain_zh": T(cap_ter, loc),
+                "all_terrains": {T(k, loc): v for k, v in terrain_counts.items()},
+                "cap_coastal": cap_coastal,
+                "cap_river": cap_river,
+                "cap_river_names": sorted({pid_to_name.get(rp, str(rp)) for rp in cap_river_pids}),
+                "cap_port_ok": cap_port_ok,
+                "any_barony_port_ok": any(b["port_ok"] for b in b_details),
+                "alt_port_baronies_zh": [b["zh"] for b in b_details if b["port_ok"] and not b["is_capital"]],
+                "entrepot": (c_id in entrepot_counties) or any(b["entrepot_prov"] for b in b_details),
+                "trade_post": any(b["trade_post"] for b in b_details),
+                "special_slots": special_slots,
+                "regional_modifiers": mods_list,
+                "holy_sites": hs_list,
+                "disasters": county_disasters.get(c_id, []),
+                "climate": climate.get(cap_pid, "no_winter"),
+                "winter_bias": winter_bias.get(cap_pid, 0.0),
+                "prosperity": c_th.get("prosperity", 0),
+                "province_size": cap_ph.get("province_size", 1),
+                "culture": cap_ph.get("culture"),
+                "culture_zh": T(cap_ph.get("culture") or "", loc),
+                "rite": cap_ph.get("rite") or cap_ph.get("religion"),
+                "rite_zh": T(cap_ph.get("rite") or cap_ph.get("religion") or "", loc),
+                "potential_goods": c_goods,
+                "potential_goods_zh": goods_annotated,
+                "district_options": c_opts,
+                "road_count": len(county_roads),
+                "neighbor_county_count": len(county_neighbor_counties),
+            })
+
+        market_opt = optimize_duchy_market(duchy_counties_data, good_to_cat, good_price, start_year=start_date[0])
+
+        neighbor_supply = {}
+        for miss_cat in market_opt["missing_basic_cats"]:
+            cat_goods = set(need_cats.get(miss_cat, []))
+            suppliers = []
+            for nd in sorted(neighbor_duchies):
+                nd_goods = set()
+                for nc in duchies[nd]["counties"]:
+                    nd_goods |= set(county_goods.get(nc, []))
+                hits = nd_goods & cat_goods
+                if miss_cat == "trade_category_alcohol" and "trade_good_grain" in nd_goods:
+                    hits.add("trade_good_beer")
+                if miss_cat == "trade_category_meat" and "trade_good_cattle" in nd_goods:
+                    hits.add("trade_good_meat")
+                if hits:
+                    suppliers.append(f"{T(nd, loc)}({','.join(T(h, loc) for h in sorted(hits))})")
+            neighbor_supply[T(miss_cat, loc)] = suppliers
+
+        # Translate market_opt
+        market_opt["missing_low_margin_cats_zh"] = [T(c, loc) for c in market_opt["missing_low_margin_cats"]]
+        market_opt["village_covered_low_margin_zh"] = [T(c, loc) for c in market_opt["village_covered_low_margin"]]
+        market_opt["missing_high_value_cats_zh"] = [T(c, loc) for c in market_opt["missing_high_value_cats"]]
+        market_opt["best_basic_cats_zh"] = [T(c, loc) for c in market_opt["best_basic_cats"]]
+        market_opt["missing_basic_cats_zh"] = [T(c, loc) for c in market_opt["missing_basic_cats"]]
+        market_opt["potential_missing_basic_zh"] = [T(c, loc) for c in market_opt["potential_missing_basic"]]
+        market_opt["best_all_cats_zh"] = [T(c, loc) for c in market_opt["best_all_cats"]]
+        for a in market_opt["assignment"]:
+            a["county_zh"] = T(a["county"], loc)
+            a["district_zh"] = T(a["district"], loc) if a["district"] else "-"
+            a["primary_zh"] = [T(g, loc) for g in a["primary"]]
+            a["processed_zh"] = [T(g, loc) for g in a["processed"]]
+        for cf in market_opt["conflicts"]:
+            cf["county_zh"] = T(cf["county"], loc)
+            cf["chosen_district_zh"] = T(cf["chosen_district"], loc)
+            cf["chosen_primary_zh"] = [T(g, loc) for g in cf["chosen_primary"]]
+            cf["dropped_unique_goods_zh"] = [
+                f"{T(g, loc)}(村庄Lv{cf['village_freeride_lv5'][g][2]}+{cf['village_freeride_lv5'][g][0]}/满级+{cf['village_freeride_lv5'][g][1]})"
+                if g in cf.get("village_freeride_lv5", {}) else T(g, loc)
+                for g in cf["dropped_unique_goods"]
+            ]
+        for c in duchy_counties_data:
+            del c["district_options"]
+
+        # Republic-vassal-adjusted core metrics (reserve 1 worst non-capital county for a republic vassal)
+        total_baronies = sum(c["barony_count"] for c in duchy_counties_data)
+        avg_baronies = round(total_baronies / max(1, len(c_list)), 2)
+        rep_candidate = None
+        core_avg_baronies = avg_baronies
+        if len(duchy_counties_data) >= 3:
+            rep_candidate = min(
+                duchy_counties_data,
+                key=lambda c: (
+                    1 if c["is_duchy_capital"] else 0,
+                    1 if c["special_slots"] or c["entrepot"] else 0,
+                    c["barony_count"],
+                    1 if c["cap_port_ok"] else 0,
+                ),
+            )
+            core_avg_baronies = round((total_baronies - rep_candidate["barony_count"]) / (len(duchy_counties_data) - 1), 2)
+
+        results.append({
+            "duchy_id": d_id,
+            "duchy_zh": T(d_id, loc),
+            "kingdom_id": d_info["kingdom"],
+            "kingdom_zh": T(d_info["kingdom"] or "", loc),
+            "capital_county": d_info["capital"],
+            "capital_county_zh": T(d_info["capital"] or "", loc),
+            "county_count": len(c_list),
+            "total_baronies": total_baronies,
+            "avg_baronies": avg_baronies,
+            "core_avg_baronies": core_avg_baronies,
+            "suggested_republic_county": f"{rep_candidate['zh']}({rep_candidate['barony_count']}男)" if rep_candidate else "-",
+            "coastal_capitals": sum(1 for c in duchy_counties_data if c["cap_coastal"]),
+            "river_capitals": sum(1 for c in duchy_counties_data if c["cap_river"]),
+            "port_ok_capitals": sum(1 for c in duchy_counties_data if c["cap_port_ok"]),
+            "port_ok_with_move": sum(1 for c in duchy_counties_data if c["any_barony_port_ok"]),
+            "entrepot_count": sum(1 for c in duchy_counties_data if c["entrepot"]),
+            "special_slot_count": sum(len(c["special_slots"]) for c in duchy_counties_data),
+            "regional_modifier_count": sum(len(c["regional_modifiers"]) for c in duchy_counties_data),
+            "holy_site_count": sum(len(c["holy_sites"]) for c in duchy_counties_data),
+            "disaster_counties": sum(1 for c in duchy_counties_data if c["disasters"]),
+            "market_opt": market_opt,
+            "neighbor_supply_for_missing_basic": neighbor_supply,
+            "neighbor_duchies_zh": sorted(T(nd, loc) for nd in neighbor_duchies),
+            "counties": duchy_counties_data,
+        })
+
+    cultures_summary = {c: cult_info[c] for c in sorted(seen_cultures) if c in cult_info}
+    return results, cultures_summary
+
+
+def main():
+    parser = argparse.ArgumentParser(description="CK3 1.21+ Tall-Play Territory & Duchy Market Analyzer")
+    parser.add_argument("targets", nargs="*", help="Title IDs (e_*/k_*/d_*/c_*) or Chinese/English names (e.g. k_hungary 西西里)")
+    parser.add_argument("--region", action="append", default=[], help="Geographical region ID from map_data/geographical_regions")
+    parser.add_argument("--search", help="Search title IDs by Chinese/English keyword and exit")
+    parser.add_argument("--date", default="1066", help="Start date: 867, 1066, 1178, or YYYY.M.D (default: 1066)")
+    parser.add_argument("--ports", choices=["all", "sea-only"], default="all", help="Port rule: all (sea+navigable river) or sea-only")
+    parser.add_argument("--include-neighbors", action="store_true", help="Also include 1-hop neighboring duchies")
+    parser.add_argument("--benchmark", action="store_true", help="Include d_sicily as S-tier benchmark reference")
+    parser.add_argument("--details", action="store_true", help="Print county-level breakdown & optimal resource plans")
+    parser.add_argument("--cultures", action="store_true", help="Print local culture trade tradition modifiers")
+    parser.add_argument("--json-out", help="Write full structured JSON output to this path")
+    parser.add_argument("--game-dir", default=str(DEFAULT_GAME_DIR), help="Path to CK3 game/ directory")
+    args = parser.parse_args()
+
+    game_dir = Path(args.game_dir)
+    if not game_dir.exists():
+        print(f"ERROR: CK3 game directory not found: {game_dir}", file=sys.stderr)
+        sys.exit(1)
+
+    loc = load_localization(game_dir)
+    empires, kingdoms, duchies, counties, baronies, prov_to_barony = load_landed_titles(game_dir)
+
+    if args.search:
+        kw = args.search.lower()
+        print(f"=== Search results for '{args.search}' ===")
+        for label, pool in (("Empire/Hegemony", empires), ("Kingdom", kingdoms), ("Duchy", duchies), ("County", counties)):
+            hits = []
+            for tid in pool:
+                zh = T(tid, loc)
+                if kw in zh.lower() or kw in tid.lower():
+                    extra = ""
+                    if label == "Kingdom":
+                        extra = f" ({len(pool[tid]['duchies'])} duchies)"
+                    elif label == "Duchy":
+                        extra = f" ({len(pool[tid]['counties'])} counties, k={T(pool[tid]['kingdom'] or '', loc)})"
+                    elif label == "County":
+                        extra = f" ({len(pool[tid]['baronies'])} baronies, d={T(pool[tid]['duchy'] or '', loc)})"
+                    hits.append(f"  {tid:<28} {zh}{extra}")
+            if hits:
+                print(f"[{label}] ({len(hits)}):")
+                for h in hits[:25]:
+                    print(h)
+        return
+
+    raw_regions, resolve_region_duchies = load_geographical_regions(game_dir, duchies, counties, baronies, prov_to_barony)
+    targets = list(args.targets)
+    if args.benchmark and "d_sicily" not in targets:
+        targets.insert(0, "d_sicily")
+
+    selected_duchies = resolve_target_duchies(targets, args.region, empires, kingdoms, duchies, counties, raw_regions, resolve_region_duchies, loc)
+    if not selected_duchies:
+        print("No valid duchies resolved. Use --search <keyword> or pass title IDs like k_hungary d_sicily.", file=sys.stderr)
+        sys.exit(1)
+
+    start_date = parse_date_arg(args.date)
+    results, cultures_summary = run_analysis(
+        game_dir, selected_duchies, start_date, port_mode=args.ports, include_neighbors=args.include_neighbors
+    )
+
+    if args.json_out:
+        out_p = Path(args.json_out)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_text(json.dumps({"date": args.date, "port_mode": args.ports, "duchies": results, "cultures": cultures_summary}, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    print(f"=== CK3 1.21 Tall-Play Summary | Date={args.date} | Ports={args.ports} | Duchies={len(results)} ===")
+    for r in results:
+        mo = r["market_opt"]
+        v_note = f"+村补{mo['village_covered_low_margin_zh']}" if mo["village_covered_low_margin_zh"] else ""
+        print(
+            f"{r['duchy_zh']}({r['duchy_id']})[{r['kingdom_zh']}]: "
+            f"{r['county_count']}伯/{r['total_baronies']}男(均{r['avg_baronies']}/去低均{r['core_avg_baronies']},可选共和:{r['suggested_republic_county']}) | "
+            f"港:{r['port_ok_capitals']}->{r['port_ok_with_move']}(海{r['coastal_capitals']}/河{r['river_capitals']}) | "
+            f"货栈:{r['entrepot_count']} | 特殊:{r['special_slot_count']} | 修正:{r['regional_modifier_count']} | "
+            f"圣地:{r['holy_site_count']} | 洪灾:{r['disaster_counties']} | "
+            f"食50/50:{mo['food_status']} | 可配给基础:{mo['best_basic_count']}/8 | "
+            f"非基础低价死角:{mo['best_low_margin_count']}/4{v_note}(缺{mo['missing_low_margin_cats_zh']}) | "
+            f"非基础高价:{mo['best_high_value_count']}/8 | 总:{mo['best_all_count']}/20"
+        )
+
+    if args.details:
+        for r in results:
+            mo = r["market_opt"]
+            v_note = f" (村庄白嫖可补:{mo['village_covered_low_margin_zh']})" if mo["village_covered_low_margin_zh"] else ""
+            print(f"\n>>> 【{r['duchy_zh']}】({r['duchy_id']}) 所属:{r['kingdom_zh']} | 首府:{r['capital_county_zh']} | 可选共和位:{r['suggested_republic_county']} | 邻接:{','.join(r['neighbor_duchies_zh'])}")
+            print(f"    食50/50:{mo['food_status']} | 可配给基础({mo['best_basic_count']}/8) 缺:{mo['missing_basic_cats_zh']} | 非基础低价死角({mo['best_low_margin_count']}/4){v_note} 缺:{mo['missing_low_margin_cats_zh']} | 非基础高价({mo['best_high_value_count']}/8) | 总({mo['best_all_count']}/20)")
+            if r["neighbor_supply_for_missing_basic"]:
+                print(f"    1跳邻补(配给路线候选): {r['neighbor_supply_for_missing_basic']}")
+            if mo["conflicts"]:
+                print(f"    互卡点: {[(x['county_zh'], '选:'+x['chosen_district_zh'], '弃独家:'+','.join(x['dropped_unique_goods_zh'])) for x in mo['conflicts']]}")
+            amap = {a["county"]: a for a in mo["assignment"]}
+            for c in r["counties"]:
+                a = amap[c["id"]]
+                spec = [f"{s['slot_zh']}@{s['barony_zh']}" for s in c["special_slots"]]
+                hs = [f"{h['zh']}({','.join(h['faiths'][:3])}|mods={h['mods']})" for h in c["holy_sites"]]
+                mods = [f"{m['zh']}({m['effects']})" for m in c["regional_modifiers"]]
+                if c["cap_coastal"] and c["cap_river"]:
+                    port_s = "海+河港"
+                elif c["cap_coastal"]:
+                    port_s = "海港"
+                elif c["cap_river"]:
+                    port_s = "河港"
+                elif c["any_barony_port_ok"]:
+                    port_s = f"迁首府可港->{','.join(c['alt_port_baronies_zh'])}"
+                else:
+                    port_s = "无港"
+                dis = ",".join(c["disasters"]) if c["disasters"] else "-"
+                print(f"    - {c['zh']}({c['id']}){'[公首]' if c['is_duchy_capital'] else ''}: {c['barony_count']}男 | {c['capital_terrain_zh']} | {port_s} | 繁{c['prosperity']}/规{c['province_size']} | {c['culture_zh']}/{c['rite_zh']} | 路{c['road_count']} | 灾:{dis}")
+                print(f"      潜力:{c['potential_goods_zh']} => 推荐:{a['district_zh']}(主{a['primary_zh']}|加{a['processed_zh']})")
+                if c["entrepot"]:
+                    print("      ★货栈枢纽 (Entrepot)")
+                if spec:
+                    print(f"      ★特殊区划: {spec}")
+                if mods:
+                    print(f"      ★地区修正: {mods}")
+                if hs:
+                    print(f"      ★圣地: {hs}")
+
+    if args.cultures and cultures_summary:
+        print("\n=== Local Cultures Trade Traditions ===")
+        for cid, ci in cultures_summary.items():
+            if ci["trade_traditions"]:
+                print(f"  {ci['zh']}({cid}): {ci['trade_traditions']}")
+
+
+if __name__ == "__main__":
+    main()

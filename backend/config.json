@@ -1,0 +1,9 @@
+{
+  "ck3_game_dir": "C:\\Program Files (x86)\\Steam\\steamapps\\common\\Crusader Kings III\\game",
+  "ck3_launcher_settings": "C:\\Program Files (x86)\\Steam\\steamapps\\common\\Crusader Kings III\\launcher\\launcher-settings.json",
+  "mods": [],
+  "output_dir": "../frontend/public/data",
+  "snapshot_dir": "./snapshots",
+  "event_chain_max_depth": 4,
+  "scripted_expand_max_depth": 1
+}

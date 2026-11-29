@@ -1,0 +1,26 @@
+# Personal local docs & update diff logs
+docs/
+logs/
+
+# Extracted Paradox / CK3 game assets & generated data (regenerated locally via sync-data.bat)
+frontend/public/assets/
+frontend/public/data/
+backend/snapshots/
+
+# Frontend dependencies & build artifacts
+frontend/node_modules/
+frontend/dist/
+*.tsbuildinfo
+
+# Python caches & virtual environments
+**/__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# OS & editor junk
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.log

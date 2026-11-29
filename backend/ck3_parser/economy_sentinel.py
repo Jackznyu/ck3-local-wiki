@@ -1,0 +1,471 @@
+"""Economy, Trade, Food & Stacking Sentinel: snapshots core CK3 mechanics and writes persistent Diff logs."""
+
+from __future__ import annotations
+
+import json
+import re
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+
+def _load_script_values(game_dir: Path) -> Tuple[Dict[str, float], Dict[str, str]]:
+    """Resolve @vars and numeric/arithmetic script_values across common/script_values."""
+    gvars: Dict[str, str] = {}
+    raw: Dict[str, str] = {}
+    sv_dir = game_dir / "common" / "script_values"
+    if sv_dir.exists():
+        for p in sorted(sv_dir.rglob("*.txt")):
+            txt = p.read_text(encoding="utf-8-sig", errors="ignore")
+            for m in re.finditer(r"^(@[a-zA-Z0-9_]+)\s*=\s*([^\n#]+)", txt, re.M):
+                gvars[m.group(1).strip()] = m.group(2).strip()
+            for m in re.finditer(r"^([a-zA-Z0-9_]+)\s*=\s*([^\n{#]+)", txt, re.M):
+                raw[m.group(1).strip()] = m.group(2).strip()
+
+    resolved: Dict[str, float] = {}
+
+    def ev(expr: str, seen: Optional[set] = None) -> Optional[float]:
+        expr = expr.strip()
+        if not expr:
+            return None
+        seen = seen or set()
+        if expr in seen:
+            return None
+        seen = seen | {expr}
+        try:
+            return float(expr)
+        except ValueError:
+            pass
+        if expr in gvars:
+            return ev(gvars[expr], seen)
+        if expr in resolved:
+            return resolved[expr]
+        if expr in raw:
+            val = ev(raw[expr], seen)
+            if val is not None:
+                resolved[expr] = val
+            return val
+        if expr.startswith("@[") and expr.endswith("]"):
+            inner = expr[2:-1]
+
+            def repl(m: re.Match) -> str:
+                tok = m.group(0)
+                v = ev(tok, seen)
+                if v is None:
+                    v = ev("@" + tok, seen)
+                return str(v) if v is not None else tok
+
+            sub = re.sub(r"@?[a-zA-Z_][a-zA-Z0-9_]*", repl, inner)
+            if re.fullmatch(r"[\d.\s+\-*/()]+", sub):
+                try:
+                    return float(eval(sub, {"__builtins__": None}, {}))
+                except Exception:
+                    return None
+        return None
+
+    for _ in range(8):
+        for k, v in raw.items():
+            if k not in resolved:
+                r = ev(v)
+                if r is not None:
+                    resolved[k] = r
+    return resolved, gvars
+
+
+def _extract_top_blocks(txt: str) -> List[Tuple[str, str]]:
+    out: List[Tuple[str, str]] = []
+    i = 0
+    n = len(txt)
+    while i < n:
+        m = re.search(r"^([a-zA-Z0-9_]+)\s*=\s*\{", txt[i:], re.M)
+        if not m:
+            break
+        name = m.group(1)
+        start = i + m.end() - 1
+        d = 0
+        for j in range(start, n):
+            if txt[j] == "{":
+                d += 1
+            elif txt[j] == "}":
+                d -= 1
+                if d == 0:
+                    out.append((name, txt[start + 1 : j]))
+                    i = j + 1
+                    break
+        else:
+            break
+    return out
+
+
+def extract_economy_snapshot(
+    game_dir: Path,
+    game_version: str,
+    stacking_data: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Build a compact, exact numeric snapshot of CK3 economy/trade/food/stacking rules."""
+    common = game_dir / "common"
+    svals, _ = _load_script_values(game_dir)
+
+    # 1. Core defines (NTrade, NProvince, NDomain, AI NTrade)
+    tracked_defines = [
+        "BASE_MAX_TRADE_ROUTE_LENGTH",
+        "BASE_MAX_TRADE_ROUTES",
+        "BASE_MAX_COMMISSION_ROUTES",
+        "MAX_DISTRIBUTION_ROUTES_PER_TIER",
+        "BASE_MAX_TRADE_MARKETS_ON_ROUTE",
+        "MAX_TRADE_MARKETS_ON_DISTRIBUTION_ROUTE",
+        "BASE_MAX_TRADE_GOODS_ON_ROUTE",
+        "MAX_TRADE_GOODS_ON_ROUTE_CAP",
+        "BASE_TRADE_CAPACITY",
+        "BUY_PRICE_SCALAR",
+        "SELL_PRICE_SCALAR",
+        "BUY_PRICE_PROSPERITY_BASELINE",
+        "BUY_PRICE_PROSPERITY_BELOW_BASELINE_MULT",
+        "SELL_PRICE_PROSPERITY_ABOVE_BASELINE_MULT",
+        "DEFAULT_TOLL_LEVEL",
+        "MIN_DISTRIBUTION_ROUTE_TIER",
+        "MAX_COMMISSION_IDLE_TIME",
+        "TAX_AT_MAX_COUNTY_PROSPERITY",
+        "DEFAULT_PROVINCE_SIZE_BASELINE",
+        "PROVINCE_SIZE_BASE_MONTHLY_CHANGE",
+        "AI_TRADE_GOOD_UNTRADED_IN_MARKET_MULT",
+        "AI_MAX_REPUBLIC_TRADE_ROUTE_LENGTH",
+        "AI_MAX_MERCHANT_TRADE_ROUTE_LENGTH_PER_COMPANY_SIZE",
+    ]
+    defines_snap: Dict[str, str] = {}
+    for rel in ("defines/00_defines.txt", "defines/ai/00_ai.txt"):
+        p = common / rel
+        if not p.exists():
+            continue
+        txt = p.read_text(encoding="utf-8-sig", errors="ignore")
+        for dk in tracked_defines:
+            m = re.search(rf"^\s*{dk}\s*=\s*(\{{[^}}]*\}}|[^\n#]+)", txt, re.M)
+            if m:
+                val = " ".join(m.group(1).split())
+                defines_snap[dk] = val
+
+    # 2. Toll levels
+    tolls_snap: Dict[str, Dict[str, float]] = {}
+    toll_p = common / "trade" / "trade_market_toll_levels" / "00_toll_levels.txt"
+    if toll_p.exists():
+        for name, body in _extract_top_blocks(toll_p.read_text(encoding="utf-8-sig", errors="ignore")):
+            r1 = re.search(r"route_owner_toll_rate\s*=\s*(-?[\d.]+)", body)
+            r2 = re.search(r"market_owner_toll_rate\s*=\s*(-?[\d.]+)", body)
+            if r1 or r2:
+                tolls_snap[name] = {
+                    "route": float(r1.group(1)) if r1 else 0.0,
+                    "market": float(r2.group(1)) if r2 else 0.0,
+                }
+
+    # 3. All Trade Goods (base_price & is_basic)
+    goods_snap: Dict[str, Dict[str, Any]] = {}
+    goods_p = common / "trade" / "trade_good_types" / "basic_trade_goods.txt"
+    if goods_p.exists():
+        for name, body in _extract_top_blocks(goods_p.read_text(encoding="utf-8-sig", errors="ignore")):
+            bp = re.search(r"base_price\s*=\s*(-?[\d.]+)", body)
+            ib = re.search(r"is_basic\s*=\s*(yes|no)", body)
+            goods_snap[name] = {
+                "base_price": float(bp.group(1)) if bp else 0.0,
+                "is_basic": (ib.group(1) == "yes") if ib else False,
+            }
+
+    # 4. Food & Province Size System
+    food_snap: Dict[str, Any] = {}
+    bm_p = common / "modifiers" / "00_basic_modifiers.txt"
+    if bm_p.exists():
+        for name, body in _extract_top_blocks(bm_p.read_text(encoding="utf-8-sig", errors="ignore")):
+            if name.startswith("province_size_level_") or name == "below_food_requirement_modifier":
+                entry: Dict[str, Any] = {}
+                for k in (
+                    "food_requirement_add",
+                    "district_slot_add",
+                    "monthly_urban_tax",
+                    "control_baseline_add",
+                    "popular_opinion_add",
+                    "province_size_baseline_add",
+                ):
+                    m = re.search(rf"\b{k}\s*=\s*([^\s#}}]+)", body)
+                    if m:
+                        raw_v = m.group(1)
+                        try:
+                            entry[k] = float(raw_v)
+                        except ValueError:
+                            entry[k] = svals.get(raw_v, raw_v)
+                food_snap[name] = entry
+
+    # 5. Core Resource / Village / Guild / Entrepot / Merchant Script Values
+    tracked_sv_keys = [
+        "food_resource_need",
+        "holding_food_need_per_size_level_bonus",
+        "below_food_requirement_popular_opinion",
+        "rural_resource_need",
+        "basic_resource_need",
+        "guild_resource_need",
+        "luxury_resource_need",
+        "entrepot_need_amount",
+        "entrepot_province_size_baseline_tier_1",
+        "entrepot_province_size_baseline_tier_4",
+        "tier_1_rural_resource",
+        "tier_2_rural_resource",
+        "tier_3_rural_resource",
+        "tier_4_rural_resource",
+        "tier_5_rural_resource",
+        "tier_1_main_resource",
+        "tier_2_main_resource",
+        "tier_3_main_resource",
+        "tier_4_main_resource",
+        "tier_5_main_resource",
+        "tier_10_main_resource",
+        "mine_tier_1_main_resource",
+        "mine_tier_5_main_resource",
+        "mine_tier_10_main_resource",
+        "copper_mine_tier_1_main_resource",
+        "copper_mine_tier_10_main_resource",
+        "precious_mine_tier_1_main_resource",
+        "precious_mine_tier_10_main_resource",
+        "iron_mine_pit_mine_5",
+        "copper_mine_pit_mine_5",
+        "precious_mine_pit_mine_5",
+        "mine_pit_mine_5",
+        "pastures_cheese_output_1",
+        "pastures_cheese_output_5",
+        "minor_wine_output_1",
+        "minor_wine_output_2",
+        "minor_wine_output_3",
+        "guild_brewery_output_per_need",
+        "guild_butchery_meat_output_per_need",
+        "guild_tannery_leather_output_per_need",
+        "paper_output_from_leather_per_level",
+        "weavers_guild_textiles_output_per_need",
+        "guild_glass_output_per_level",
+        "jewelry_output_from_jewelry_materials_per_level",
+        "invite_merchants_max_capital_merchants_value",
+        "gdp_commission_route_cost_value",
+    ]
+    sv_snap = {k: round(svals[k], 6) for k in tracked_sv_keys if k in svals}
+
+    # 6. Terrain Production Multipliers & Food
+    terrains_snap: Dict[str, Dict[str, float]] = {}
+    ter_p = common / "terrain_types" / "00_terrains.txt"
+    if ter_p.exists():
+        for name, body in _extract_top_blocks(ter_p.read_text(encoding="utf-8-sig", errors="ignore")):
+            tmods: Dict[str, float] = {}
+            for mk, mv in re.findall(r"(trade_(?:good|category)_[a-z0-9_]+_production_mult|food_supply_add)\s*=\s*([^\s#}]+)", body):
+                try:
+                    tmods[mk] = float(mv)
+                except ValueError:
+                    if mv in svals:
+                        tmods[mk] = round(svals[mv], 6)
+            if tmods:
+                terrains_snap[name] = tmods
+
+    # 7. Stacking Compendium Compact Fingerprint (every entry's key -> effects summary)
+    stacking_snap: Dict[str, str] = {}
+    if stacking_data:
+        for sec_name, col_keys in (
+            ("districts", ("early_unlock", "extra_slots", "unique_buildings", "direct_bonuses")),
+            ("economy", ("traditions", "tenets", "legacies", "buildings")),
+            ("military", ("global_stats", "size_cap", "stationed_buildings", "trait_synergy", "tactics_control")),
+        ):
+            for row in stacking_data.get(sec_name, []):
+                rid = row.get("id", "?")
+                rname = row.get("name_zh", rid)
+                for ck in col_keys:
+                    for e in row.get(ck, []):
+                        ekey = f"{sec_name}:{rname}:{ck}:{e.get('id', '?')}:{e.get('name_zh', '?')}"
+                        sig = f"{e.get('inline_summary', '')} | {e.get('short_tag', '')} | {'; '.join(e.get('effects', []))}"
+                        stacking_snap[ekey] = sig
+
+    return {
+        "game_version": game_version,
+        "created_at": datetime.now(timezone.utc).isoformat(),
+        "defines": defines_snap,
+        "toll_levels": tolls_snap,
+        "trade_goods": goods_snap,
+        "food_system": food_snap,
+        "script_values": sv_snap,
+        "terrains": terrains_snap,
+        "stacking": stacking_snap,
+    }
+
+
+def _diff_flat_dict(prev: Dict[str, Any], curr: Dict[str, Any]) -> Dict[str, List[Tuple[str, Any, Any]]]:
+    added: List[Tuple[str, Any, Any]] = []
+    removed: List[Tuple[str, Any, Any]] = []
+    changed: List[Tuple[str, Any, Any]] = []
+    for k, v in curr.items():
+        if k not in prev:
+            added.append((k, None, v))
+        elif prev[k] != v:
+            changed.append((k, prev[k], v))
+    for k, v in prev.items():
+        if k not in curr:
+            removed.append((k, v, None))
+    return {"added": sorted(added), "changed": sorted(changed), "removed": sorted(removed)}
+
+
+def update_economy_sentinel_and_logs(
+    snapshot_dir: Path,
+    logs_dir: Path,
+    game_dir: Path,
+    game_version: str,
+    stacking_data: Optional[Dict[str, Any]] = None,
+    decision_changelog: Optional[Dict[str, Any]] = None,
+    trigger_source: str = "manual_sync",
+) -> Dict[str, Any]:
+    """Snapshot economy/stacking mechanics, diff against previous snapshot, and write persistent logs/."""
+    snapshot_dir.mkdir(parents=True, exist_ok=True)
+    logs_dir.mkdir(parents=True, exist_ok=True)
+
+    safe_ver = "".join(c if c.isalnum() or c in "._-" else "_" for c in game_version).strip("_") or "unknown"
+    curr_snap = extract_economy_snapshot(game_dir, game_version, stacking_data=stacking_data)
+
+    existing = sorted(snapshot_dir.glob("economy_snapshot_*.json"), key=lambda p: p.stat().st_mtime)
+    prev_snap: Optional[Dict[str, Any]] = None
+    for p in reversed(existing):
+        try:
+            d = json.loads(p.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if d.get("game_version") != game_version:
+            prev_snap = d
+            break
+    if prev_snap is None and existing:
+        try:
+            prev_snap = json.loads(existing[-1].read_text(encoding="utf-8"))
+        except Exception:
+            prev_snap = None
+
+    snap_path = snapshot_dir / f"economy_snapshot_{safe_ver}.json"
+    snap_path.write_text(json.dumps(curr_snap, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    sections = ("defines", "toll_levels", "trade_goods", "food_system", "script_values", "terrains", "stacking")
+    diffs: Dict[str, Dict[str, List[Tuple[str, Any, Any]]]] = {}
+    economy_changed_count = 0
+    stacking_changed_count = 0
+
+    if prev_snap is not None:
+        for sec in sections:
+            df = _diff_flat_dict(prev_snap.get(sec, {}), curr_snap.get(sec, {}))
+            diffs[sec] = df
+            cnt = len(df["added"]) + len(df["changed"]) + len(df["removed"])
+            if sec == "stacking":
+                stacking_changed_count += cnt
+            else:
+                economy_changed_count += cnt
+
+    prev_ver = prev_snap.get("game_version") if prev_snap else None
+    is_baseline = prev_snap is None
+    now_local = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    ts_tag = datetime.now().strftime("%Y%m%d_%H%M%S")
+
+    # Build human & AI readable Markdown report
+    lines: List[str] = [
+        f"# CK3 本地 Wiki 更新与平衡性 Diff 日志",
+        "",
+        f"- **同步时间**：`{now_local}`",
+        f"- **触发来源**：`{trigger_source}`",
+        f"- **当前游戏版本**：`{game_version}`",
+        f"- **对比基线版本**：`{prev_ver or '无（首次建立基线）'}`",
+        f"- **经济 / 贸易 / 食物核心参数变更**：**`{economy_changed_count}`** 项",
+        f"- **构筑叠加图鉴 (`stacking.json`) 变更**：**`{stacking_changed_count}`** 项",
+    ]
+
+    if decision_changelog and not decision_changelog.get("is_initial_baseline"):
+        dd = decision_changelog.get("decisions", {})
+        ed = decision_changelog.get("events", {})
+        lines.append(
+            f"- **决议 / 关联事件变更**：决议 +{len(dd.get('added', []))} / ~{len(dd.get('modified', []))} / -{len(dd.get('removed', []))}；"
+            f"事件 +{len(ed.get('added', []))} / ~{len(ed.get('modified', []))} / -{len(ed.get('removed', []))}"
+        )
+
+    lines.append("")
+    if is_baseline:
+        lines.extend([
+            "> **首次建立经济与图鉴基线快照**（已保存至 `backend/snapshots/" + snap_path.name + "`）。",
+            "> 下次游戏更新并重新同步（或启动 Wiki 自动检测到新版本）时，此处将自动输出精确的 `旧值 → 新值` 变更清单，供直接更新攻略考据与 Skill。",
+            "",
+            "## 当前基线摘要",
+            f"- 商品总数：`{len(curr_snap['trade_goods'])}`（其中 `is_basic=yes`：`{sum(1 for v in curr_snap['trade_goods'].values() if v.get('is_basic'))}` 种）",
+            f"- 追踪核心 defines：`{len(curr_snap['defines'])}` 项 | 核心脚本数值：`{len(curr_snap['script_values'])}` 项",
+            f"- 追踪地形经济修正：`{len(curr_snap['terrains'])}` 种 | 构筑叠加图鉴条目：`{len(curr_snap['stacking'])}` 条",
+        ])
+    elif economy_changed_count == 0 and stacking_changed_count == 0:
+        lines.extend([
+            "> **结论：核心经济 / 贸易 / 食物 / 地形数值与构筑叠加图鉴均无变化，攻略考据文档与种田分析 Skill 无需修改。**",
+        ])
+    else:
+        need_skill_sync = economy_changed_count > 0
+        lines.extend([
+            f"> **同步建议**：{'检测到经济/供需/食物核心参数发生变动，建议把本文件发给 AI 同步更新 `docs/03-ck3-121-贸易供需与经济机制源码考据.md` 与 `local_skills/ck3-tall-analyzer/SKILL.md`！' if need_skill_sync else '仅构筑叠加图鉴有变动（图鉴本身已自动更新），考据文档与种田 Skill 的供需数值无需改动。'}",
+            "",
+        ])
+        sec_labels = {
+            "defines": "一、核心贸易 / 市场 / 省份 Defines 变更",
+            "toll_levels": "二、市场通行费档位变更",
+            "trade_goods": "三、商品单价与 is_basic 基础品属性变更",
+            "food_system": "四、食物需求与聚集地规模等级变更",
+            "script_values": "五、资源产出 / 村庄 / 行会 / 货栈 / 商人核心数值变更",
+            "terrains": "六、地形特产倍率与食物加成变更",
+            "stacking": "七、构筑叠加图鉴条目变更（图鉴已自动重算）",
+        }
+        for sec in sections:
+            df = diffs.get(sec, {})
+            cnt = len(df.get("added", [])) + len(df.get("changed", [])) + len(df.get("removed", []))
+            if cnt == 0:
+                continue
+            lines.append(f"## {sec_labels[sec]}（共 {cnt} 项）")
+            lines.append("")
+            limit = 80 if sec == "stacking" else 200
+            shown = 0
+            for k, old_v, new_v in df["changed"]:
+                if shown >= limit:
+                    break
+                lines.append(f"- **[修改]** `{k}`：`{old_v}` → `{new_v}`")
+                shown += 1
+            for k, _, new_v in df["added"]:
+                if shown >= limit:
+                    break
+                lines.append(f"- **[新增]** `{k}`：`{new_v}`")
+                shown += 1
+            for k, old_v, _ in df["removed"]:
+                if shown >= limit:
+                    break
+                lines.append(f"- **[移除]** `{k}`（原值：`{old_v}`）")
+                shown += 1
+            if cnt > limit:
+                lines.append(f"- *（其余 {cnt - limit} 项省略，完整数据见快照对比）*")
+            lines.append("")
+
+    report_md = "\n".join(lines) + "\n"
+    latest_path = logs_dir / "latest_update_report.md"
+    latest_path.write_text(report_md, encoding="utf-8")
+
+    # Archive timestamped log whenever it's a version change, initial baseline, manual sync, or has diffs
+    archived_name = None
+    if is_baseline or prev_ver != game_version or economy_changed_count > 0 or stacking_changed_count > 0 or trigger_source != "startup_auto_check":
+        archived_name = f"sync_{ts_tag}_{safe_ver}.md"
+        (logs_dir / archived_name).write_text(report_md, encoding="utf-8")
+
+    # Append compact JSONL history record
+    hist_rec = {
+        "time": now_local,
+        "trigger": trigger_source,
+        "version": game_version,
+        "previous_version": prev_ver,
+        "is_baseline": is_baseline,
+        "economy_changes": economy_changed_count,
+        "stacking_changes": stacking_changed_count,
+        "log_file": archived_name or latest_path.name,
+    }
+    with open(logs_dir / "sync_history.jsonl", "a", encoding="utf-8") as f:
+        f.write(json.dumps(hist_rec, ensure_ascii=False) + "\n")
+
+    return {
+        "economy_changes": economy_changed_count,
+        "stacking_changes": stacking_changed_count,
+        "is_baseline": is_baseline,
+        "previous_version": prev_ver,
+        "latest_report": str(latest_path),
+        "archived_report": str(logs_dir / archived_name) if archived_name else None,
+    }

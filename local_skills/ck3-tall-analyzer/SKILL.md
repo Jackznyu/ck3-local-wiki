@@ -42,7 +42,7 @@ python "f:\Work\ck3-local-wiki\local_skills\ck3-tall-analyzer\scripts\ck3_tall_a
 ### 按需参考路由（仅对应场景读取，避免冗余上下文）
 | 触发场景 | 需读取的精简参考文件（位于本 Skill 目录 `references/`） |
 | :--- | :--- |
-| 宗教双区流 / 内陆无港娱乐区 / 9 税种×5 属性 / 特殊矿山配村庄 / 车队驿站 | `references/tax-and-religious.md` |
+| 宗教双区流 / 内陆无港娱乐区 / 9 税种×5 属性 / 传统村庄流与住宅共存 / 特殊矿山配村庄 / 车队驿站 | `references/tax-and-religious.md` |
 | 商共 / 共和制选址（配 `--mode republic`） | `references/republic-siting.md` |
 | 庄园家主厅「小吸大」男爵大城流 / 曼荼罗寺庙城堡（配 `--mode baron`） | `references/baron-siphon.md` |
 | 氏族制 / 行政制 / 天朝制 / 贤能制 / 宫帐制（直辖城市、国库与庄园宅邸产货） | `references/governments-settled.md` |

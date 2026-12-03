@@ -18,6 +18,7 @@ frontend/dist/
 *.py[cod]
 .venv/
 venv/
+local_skills/ck3-tall-analyzer/scripts/.cache/
 
 # OS & editor junk
 .DS_Store

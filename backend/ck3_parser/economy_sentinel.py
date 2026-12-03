@@ -128,6 +128,8 @@ def extract_economy_snapshot(
         "TAX_AT_MAX_COUNTY_PROSPERITY",
         "DEFAULT_PROVINCE_SIZE_BASELINE",
         "PROVINCE_SIZE_BASE_MONTHLY_CHANGE",
+        "COUNTY_DISTRICT_SLOTS",
+        "STEWARDSHIP_SKILL_FOR_DOMAIN_LIMIT_INCREASE",
         "AI_TRADE_GOOD_UNTRADED_IN_MARKET_MULT",
         "AI_MAX_REPUBLIC_TRADE_ROUTE_LENGTH",
         "AI_MAX_MERCHANT_TRADE_ROUTE_LENGTH_PER_COMPANY_SIZE",
@@ -259,6 +261,124 @@ def extract_economy_snapshot(
             if tmods:
                 terrains_snap[name] = tmods
 
+    # 6.5 Skill -> Tax Multipliers & County Control Levels (00_basic_modifiers.txt)
+    skill_ctrl_snap: Dict[str, Dict[str, float]] = {}
+    if bm_p.exists():
+        bm_txt = bm_p.read_text(encoding="utf-8-sig", errors="ignore")
+        for name, body in _extract_top_blocks(bm_txt):
+            if name.endswith("_modifier_with_offset") or re.fullmatch(r"county_control_level_\d+", name):
+                clean = re.sub(r"#.*", "", body)
+                entry: Dict[str, float] = {}
+                for mk, mv in re.findall(
+                    r"\b([a-z0-9_]*(?:tax_mult|trade_[a-z0-9_]+|prosperity_[a-z0-9_]+|domicile_monthly_gold_mult|all_tax_mult))\s*=\s*(-?[\d.]+)",
+                    clean,
+                ):
+                    entry[mk] = float(mv)
+                if entry:
+                    skill_ctrl_snap[name] = entry
+
+    # 6.6 Permanent Bounty / Regional Modifiers (map_data/geographical_regions/*.txt)
+    bounty_snap: Dict[str, Dict[str, Any]] = {}
+    mod_effects_cache: Dict[str, Dict[str, Any]] = {}
+    mod_dir = common / "modifiers"
+    if mod_dir.exists():
+        for mp in sorted(mod_dir.rglob("*.txt")):
+            for mname, mbody in _extract_top_blocks(mp.read_text(encoding="utf-8-sig", errors="ignore")):
+                mclean = re.sub(r"#.*", "", mbody)
+                effs: Dict[str, Any] = {}
+                for ek, ev in re.findall(r"\b([a-z0-9_]+)\s*=\s*(-?[\d.]+)", mclean):
+                    effs[ek] = float(ev)
+                if effs:
+                    mod_effects_cache[mname] = effs
+    gr_dir = game_dir / "map_data" / "geographical_regions"
+    if gr_dir.exists():
+        for grp in sorted(gr_dir.glob("*.txt")):
+            for rname, rbody in _extract_top_blocks(grp.read_text(encoding="utf-8-sig", errors="ignore")):
+                rclean = re.sub(r"#.*", "", rbody)
+                rmods = re.findall(r"\b(?:county_modifier|province_modifier)\s*=\s*([a-zA-Z0-9_]+)", rclean)
+                if not rmods:
+                    continue
+                targets: List[str] = []
+                for tk in ("duchies", "counties", "provinces"):
+                    tm = re.search(rf"\b{tk}\s*=\s*\{{([^}}]*)\}}", rclean)
+                    if tm:
+                        targets.extend(f"{tk[0]}:{tok}" for tok in tm.group(1).split())
+                bounty_snap[rname] = {
+                    "modifiers": rmods,
+                    "targets_count": len(targets),
+                    "effects": {m: mod_effects_cache.get(m, {}) for m in rmods},
+                }
+
+    # 6.7 Core Regular / Primary / Key Resource District Building Top-Tier Stats (catches nerfs & bugfixes)
+    def _res_num(tok: str) -> Optional[float]:
+        try:
+            return float(tok)
+        except ValueError:
+            return svals.get(tok)
+
+    district_bldg_snap: Dict[str, Dict[str, Any]] = {}
+    bldg_files: List[Path] = []
+    reg_b_dir = common / "buildings" / "regular_district_buildings"
+    if reg_b_dir.exists():
+        bldg_files.extend(sorted(reg_b_dir.glob("*.txt")))
+    for extra_rel in (
+        "buildings/regular_primary_buildings.txt",
+        "buildings/resource_district_buildings/silk_district_buildings.txt",
+        "buildings/resource_district_buildings/mine_district_buildings.txt",
+    ):
+        ep = common / extra_rel
+        if ep.exists():
+            bldg_files.append(ep)
+
+    for bp in bldg_files:
+        btxt = bp.read_text(encoding="utf-8-sig", errors="ignore")
+        for bname, bbody in _extract_top_blocks(btxt):
+            if not (bname.endswith("_5") or bname.endswith("_04") or bname.endswith("_10") or bname.endswith("_3") and "walls" in bp.name):
+                continue
+            clean = re.sub(r"#.*", "", bbody)
+            base_part = re.sub(r"trade_good_need\s*=\s*\{(?:[^{}]|\{(?:[^{}]|\{[^{}]*\})*\})*\}", "", clean)
+            base_tax: Dict[str, float] = {}
+            for tk, tv in re.findall(r"\b(monthly_[a-z_]+tax)\s*=\s*([^\s}]+)", base_part):
+                rv = _res_num(tv)
+                if rv is not None:
+                    base_tax[tk] = round(base_tax.get(tk, 0.0) + rv, 4)
+            base_mult: Dict[str, float] = {}
+            for mk, mv in re.findall(r"\b([a-z_]+tax_mult|baron_tax_contribution_mult)\s*=\s*([^\s}]+)", base_part):
+                rv = _res_num(mv)
+                if rv is not None:
+                    base_mult[mk] = round(base_mult.get(mk, 0.0) + rv, 4)
+            need_tax: Dict[str, float] = {}
+            need_mult: Dict[str, float] = {}
+            for nm in re.finditer(r"trade_good_need\s*=\s*\{((?:[^{}]|\{(?:[^{}]|\{[^{}]*\})*\})*)\}", clean):
+                nb = nm.group(1)
+                cnt_m = re.search(r"can_be_filled_multiple_times\s*=\s*(\d+)", nb)
+                cnt = int(cnt_m.group(1)) if cnt_m else 1
+                for tk, tv in re.findall(r"\b(monthly_[a-z_]+tax)\s*=\s*([^\s}]+)", nb):
+                    rv = _res_num(tv)
+                    if rv is not None:
+                        need_tax[tk] = round(need_tax.get(tk, 0.0) + rv * cnt, 4)
+                for mk, mv in re.findall(r"\b([a-z_]+tax_mult|baron_tax_contribution_mult)\s*=\s*([^\s}]+)", nb):
+                    rv = _res_num(mv)
+                    if rv is not None:
+                        need_mult[mk] = round(need_mult.get(mk, 0.0) + rv * cnt, 4)
+            ctrl_vals = [rv for tv in re.findall(r"\bcontrol_baseline_add\s*=\s*([^\s}]+)", base_part) if (rv := _res_num(tv)) is not None]
+            psize_vals = [rv for tv in re.findall(r"\bprovince_size_baseline_add\s*=\s*([^\s}]+)", base_part) if (rv := _res_num(tv)) is not None]
+            sig: Dict[str, Any] = {}
+            if base_tax:
+                sig["base_tax"] = base_tax
+            if need_tax:
+                sig["need_tax_max"] = need_tax
+            if base_mult:
+                sig["base_mult"] = base_mult
+            if need_mult:
+                sig["need_mult_max"] = need_mult
+            if ctrl_vals:
+                sig["base_ctrl"] = round(sum(ctrl_vals), 3)
+            if psize_vals:
+                sig["base_psize"] = round(sum(psize_vals), 3)
+            if sig:
+                district_bldg_snap[bname] = sig
+
     # 7. Stacking Compendium Compact Fingerprint (every entry's key -> effects summary)
     stacking_snap: Dict[str, str] = {}
     if stacking_data:
@@ -285,6 +405,9 @@ def extract_economy_snapshot(
         "food_system": food_snap,
         "script_values": sv_snap,
         "terrains": terrains_snap,
+        "skill_tax_and_control": skill_ctrl_snap,
+        "bounty_regions": bounty_snap,
+        "district_buildings": district_bldg_snap,
         "stacking": stacking_snap,
     }
 
@@ -339,13 +462,28 @@ def update_economy_sentinel_and_logs(
     snap_path = snapshot_dir / f"economy_snapshot_{safe_ver}.json"
     snap_path.write_text(json.dumps(curr_snap, ensure_ascii=False, indent=2), encoding="utf-8")
 
-    sections = ("defines", "toll_levels", "trade_goods", "food_system", "script_values", "terrains", "stacking")
+    sections = (
+        "defines",
+        "toll_levels",
+        "trade_goods",
+        "food_system",
+        "script_values",
+        "terrains",
+        "skill_tax_and_control",
+        "bounty_regions",
+        "district_buildings",
+        "stacking",
+    )
     diffs: Dict[str, Dict[str, List[Tuple[str, Any, Any]]]] = {}
     economy_changed_count = 0
     stacking_changed_count = 0
 
     if prev_snap is not None:
         for sec in sections:
+            # Skip newly introduced sentinel sections when comparing against an older schema snapshot
+            if sec not in prev_snap:
+                diffs[sec] = {"added": [], "changed": [], "removed": []}
+                continue
             df = _diff_flat_dict(prev_snap.get(sec, {}), curr_snap.get(sec, {}))
             diffs[sec] = df
             cnt = len(df["added"]) + len(df["changed"]) + len(df["removed"])
@@ -407,7 +545,10 @@ def update_economy_sentinel_and_logs(
             "food_system": "四、食物需求与聚集地规模等级变更",
             "script_values": "五、资源产出 / 村庄 / 行会 / 货栈 / 商人核心数值变更",
             "terrains": "六、地形特产倍率与食物加成变更",
-            "stacking": "七、构筑叠加图鉴条目变更（图鉴已自动重算）",
+            "skill_tax_and_control": "七、五大属性税种倍率与控制力档位变更",
+            "bounty_regions": "八、物产丰饶区与永久地区修正变更",
+            "district_buildings": "九、常规/资源区划满级建筑税收与倍率变更",
+            "stacking": "十、构筑叠加图鉴条目变更（图鉴已自动重算）",
         }
         for sec in sections:
             df = diffs.get(sec, {})

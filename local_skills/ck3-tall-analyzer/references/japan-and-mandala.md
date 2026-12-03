@@ -35,5 +35,5 @@
 ### 2. 选址铁律
 - **前期（直辖 2~4）**：只看 **1~2 块终极单县**（优先 5~6 男爵槽巨县 + 本地高价值/香料/糖/矿 + 宗教税基础）；用 `--sort tall-county` 一眼挑出区域最强首府县。
 - **中后期两条顶级出路**：
-  1. **宗教税巅峰流**：首都神庙奇观（`+35%` 宗教税）+ 寺庙城堡自带 `mandala_district` + `temple_district` 额外槽位，叠加参考 `references/tax-and-religious.md`。
+  1. **宗教税巅峰流**：首都神庙奇观（`+35%` 宗教税）+ 寺庙城堡自带 `mandala_district` + `temple_district` 额外槽位，叠加参考 `references/religious-and-theocracy.md`。
   2. **曼荼罗「小吸大」超级变体**：借 `temple_citadel_holding` 免强占神殿槽的机制，在 6 男爵巨县（如爪哇马塔兰 `d_JAV_mataram` 等东南亚肥县）直辖小首府庄园家主厅 V，同时吸 **5 座城市男爵大城**（详见 `references/baron-siphon.md`）。

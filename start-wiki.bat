@@ -6,6 +6,9 @@ set "ROOT=%~dp0"
 echo [CK3 Wiki] Starting Python sync API on http://127.0.0.1:8765 ...
 start "CK3-Wiki-API" /min cmd /c "python ""%ROOT%backend\server.py"""
 
+echo [CK3 Wiki] Warming Skill analyzer cache in background ...
+start "CK3-Skill-Cache" /min cmd /c "python ""%ROOT%local_skills\ck3-tall-analyzer\scripts\ck3_tall_analyzer.py"" --warm-cache"
+
 echo [CK3 Wiki] Opening browser http://localhost:5173 in 2 seconds ...
 start "" /b cmd /c "timeout /t 2 /nobreak >nul && start http://localhost:5173"
 

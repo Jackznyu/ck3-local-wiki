@@ -18,7 +18,8 @@ import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from .clausewitz import parse_text, resolve_local_vars
+from .clausewitz import Node, parse_text, resolve_local_vars
+from .extract_buildings import _load_district_building_map
 from .localization import LocalizationStore
 from .modifiers import extract_modifiers_from_block
 from .translator import ScriptRegistry
@@ -59,6 +60,7 @@ UNIT_ROWS = [
 DISTRICT_ROWS = [
     ("port", "港口区", "port_district", "pb_port_01", "00_port_district_buildings.txt"),
     ("guild", "行会区", "guild_district", "pb_guild_01", "00_guild_district_buildings.txt"),
+    ("market", "市场区", "market_district", "pb_market_01", "00_market_district_buildings.txt"),
     ("religious_community", "宗教社区", "religious_community_district", "pb_religious_community_01", "00_religious_community_district_buildings.txt"),
     ("temple", "神殿区", "temple_district", "pb_temple_01", "00_temple_district_buildings.txt"),
     ("urban_housing", "住宅区", "urban_housing_district", "pb_urban_housing_01", "00_urban_housing_district_buildings.txt"),
@@ -364,6 +366,30 @@ def _loc_name(loc: LocalizationStore, key: str, extra_keys: Optional[List[str]] 
             return zh, en
     zh, en = loc.get_pair(key)
     return zh, en
+
+
+def _unlock_parameters(potential: Node, scripts: ScriptRegistry) -> List[str]:
+    """Find positive unlock sources, including shared scripted requirements."""
+    params = []
+    expanded = set()
+
+    def visit(block: Node) -> None:
+        for node in block.children:
+            if node.op != "=" or node.key in ("NOT", "NOR", "NAND"):
+                continue
+            if node.is_block:
+                visit(node)
+            elif node.key in ("has_cultural_parameter", "has_doctrine_parameter", "has_rite_parameter"):
+                if not node.value.endswith(("_forbidden", "_forbidden_strict")):
+                    params.append(node.value)
+            elif node.value == "yes" and node.key not in expanded:
+                trigger = scripts.scripted_triggers.get(node.key)
+                if trigger:
+                    expanded.add(node.key)
+                    visit(trigger[0])
+
+    visit(potential)
+    return list(dict.fromkeys(params))
 
 
 def extract_stacking_module(
@@ -864,6 +890,8 @@ def extract_stacking_module(
 
     # 2c. Scan ALL unique sub-buildings unlocked by culture/faith parameters
     file_to_did = {subf: did for did, _, _, _, subf in DISTRICT_ROWS if subf}
+    district_ids = {code: did for did, _, code, _, _ in DISTRICT_ROWS}
+    parents = _load_district_building_map([game_dir, *(mod_dirs or [])], loc)
     for folder in ("regular_district_buildings", "resource_district_buildings"):
         dpath = game_dir / "common" / "buildings" / folder
         if not dpath.exists():
@@ -875,14 +903,10 @@ def extract_stacking_module(
             txt = p.read_text(encoding="utf-8-sig", errors="ignore")
             for m in re.finditer(r"^([a-z0-9_]+_(?:1|01))\s*=\s*\{(.*?)^\}", txt, re.M | re.S):
                 bname, body = m.group(1), m.group(2)
-                pot_m = re.search(r"can_construct_potential\s*=\s*\{(.*?)\n\t\}", body, re.S)
-                if not pot_m:
+                potential = parse_text(body).get("can_construct_potential")
+                if not potential:
                     continue
-                cprs = [
-                    x
-                    for x in re.findall(r"has_(?:cultural|doctrine|rite)_parameter\s*=\s*([a-z0-9_]+)", pot_m.group(1))
-                    if not x.endswith("_forbidden") and not x.endswith("_forbidden_strict")
-                ]
+                cprs = _unlock_parameters(potential, scripts)
                 if not cprs:
                     continue
                 b_zh, b_en = _loc_name(loc, bname, [f"building_{bname}", bname])
@@ -908,19 +932,26 @@ def extract_stacking_module(
                     "jump_query": b_zh,
                     "desc_zh": "",
                 }
-                district_map[did]["unique_buildings"].append(
-                    make_entry(
-                        first_owner,
-                        effects=(b_effs[:6] if b_effs else ["解锁专属子建筑线（详见「建筑与奇观」板块）"]),
-                        short_tag=owner_names[0].split("]")[-1][:6] if owner_names else "专属",
-                        stackable="stack",
-                        stack_note="解锁独立子建筑，可与其他槽位/建筑自由搭配",
-                        condition=f"解锁来源：{' / '.join(owner_names[:5])}" if owner_names else "",
-                        override_name=b_zh,
-                        override_tab="buildings",
-                        override_query=b_zh,
-                    )
+                conditions = ["解锁来源：" + " / ".join(owner_names[:5])] if owner_names else []
+                if potential.get_str("barony.trade_market.trade_market_capital") == "barony":
+                    conditions.append("限市场首府男爵领")
+                if potential.get_str("building_caravanserai_requirement_trigger") == "yes":
+                    conditions.append("伊比利亚和解结局后，当地也可解锁")
+                entry = make_entry(
+                    first_owner,
+                    effects=(b_effs[:6] if b_effs else ["解锁专属子建筑线（详见「建筑与奇观」板块）"]),
+                    short_tag=owner_names[0].split("]")[-1][:6] if owner_names else "专属",
+                    stackable="stack",
+                    stack_note="解锁独立子建筑，可与其他槽位/建筑自由搭配",
+                    condition="。".join(conditions),
+                    override_name=b_zh,
+                    override_tab="buildings",
+                    override_query=b_zh,
                 )
+                # A building file can serve multiple districts (e.g. caravanserai).
+                targets = {district_ids[k] for k, _, _ in parents.get(bname, []) if k in district_ids}
+                for target in targets or {did}:
+                    district_map[target]["unique_buildings"].append(entry)
 
     # ------------------------------------------------------------------
     # 3. SCAN ALL TRAIT CONDITIONAL CULTURE/FAITH MODIFIERS (common/traits)

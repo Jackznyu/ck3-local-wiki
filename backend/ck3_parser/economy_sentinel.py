@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import json
 import re
+from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+
+from .clausewitz import parse_text
 
 
 def _load_script_values(game_dir: Path) -> Tuple[Dict[str, float], Dict[str, str]]:
@@ -330,10 +333,31 @@ def extract_economy_snapshot(
         if ep.exists():
             bldg_files.append(ep)
 
+    # Keep new coverage separate so older snapshots don't report every tier as a buff.
+    skill_rules: Dict[str, Any] = {}
+    contract = common / "subject_contracts/contracts/republic.txt"
+    if contract.exists():
+        text = re.sub(r"#.*", "", contract.read_text(encoding="utf-8-sig"))
+        tax = parse_text(text)
+        for key in ("republic_government_obligations", "obligation_levels", "default", "tax"):
+            tax = tax.get(key)
+            if tax is None:
+                break
+        if tax is not None:
+            skill_rules["republic_tax"] = " ".join(tax.raw_slice(text).split())
+    for key in ("gdp_republic_dedicated_contributors_tax_value", "manor_comfort_need"):
+        if key in svals:
+            skill_rules[key] = svals[key]
+
     for bp in bldg_files:
         btxt = bp.read_text(encoding="utf-8-sig", errors="ignore")
         for bname, bbody in _extract_top_blocks(btxt):
-            if not (bname.endswith("_5") or bname.endswith("_04") or bname.endswith("_10") or bname.endswith("_3") and "walls" in bp.name):
+            top_tier = bname.endswith(("_5", "_04", "_10")) or (bname.endswith("_3") and "walls" in bp.name)
+            if not top_tier and not bname.startswith((
+                "pb_walls_", "pb_bureaucratic_", "pb_border_forts_", "pb_religious_community_",
+                "pb_manor_houses_", "manor_chamber_blocks_", "court_of_law_", "gatehouses_",
+                "notary_", "city_archive_", "farming_fields_",
+            )):
                 continue
             clean = re.sub(r"#.*", "", bbody)
             base_part = re.sub(r"trade_good_need\s*=\s*\{(?:[^{}]|\{(?:[^{}]|\{[^{}]*\})*\})*\}", "", clean)
@@ -377,7 +401,8 @@ def extract_economy_snapshot(
             if psize_vals:
                 sig["base_psize"] = round(sum(psize_vals), 3)
             if sig:
-                district_bldg_snap[bname] = sig
+                target = district_bldg_snap if top_tier else skill_rules
+                target[bname] = sig
 
     # 7. Stacking Compendium Compact Fingerprint (every entry's key -> effects summary)
     stacking_snap: Dict[str, str] = {}
@@ -408,6 +433,7 @@ def extract_economy_snapshot(
         "skill_tax_and_control": skill_ctrl_snap,
         "bounty_regions": bounty_snap,
         "district_buildings": district_bldg_snap,
+        "skill_rules": skill_rules,
         "stacking": stacking_snap,
     }
 
@@ -427,6 +453,45 @@ def _diff_flat_dict(prev: Dict[str, Any], curr: Dict[str, Any]) -> Dict[str, Lis
     return {"added": sorted(added), "changed": sorted(changed), "removed": sorted(removed)}
 
 
+def _version_tag(version: str) -> str:
+    return "".join(c if c.isalnum() or c in "._-" else "_" for c in version).strip("_") or "unknown"
+
+
+def _building_tiers(data: Dict[str, Any]) -> Dict[str, Any]:
+    """Capture every tier, including secondary outputs and conditional effects."""
+    tiers = {}
+    for building in data["buildings"]:
+        for tier in building["tiers"]:
+            effects = list(tier["modifiers"])
+            for field, label in (("district_level_req", "区划等级要求"), ("cost", "造价")):
+                if tier.get(field) is not None:
+                    effects.append(f"{label} {tier[field]}")
+            tiers[tier["id"]] = {"name": tier["name_zh"], "effects": sorted(effects)}
+    return tiers
+
+
+def _tier_report(previous, current, path: Path, previous_version: str, version: str) -> int:
+    lines = [f"# 建筑逐级对照 · {previous_version} → {version}", "",
+             "列出费用、区划等级门槛和 Wiki 效果文本的差异。文字修订也可能计入。", ""]
+    count = 0
+    for key in sorted(previous.keys() | current.keys()):
+        before, after = previous.get(key, {}), current.get(key, {})
+        old = Counter(before.get("effects", []))
+        new = Counter(after.get("effects", []))
+        if before and after and old == new:
+            continue
+        count += 1
+        lines.extend([f"## {(after or before)['name']} (`{key}`)", ""])
+        if not before or not after:
+            lines.append("- 新增等级" if after else "- 移除等级")
+        lines.extend(f"- 原值 {s}" for s in (old - new).elements())
+        lines.extend(f"- 新值 {s}" for s in (new - old).elements())
+        lines.append("")
+    if count:
+        path.write_text("\n".join(lines), encoding="utf-8")
+    return count
+
+
 def update_economy_sentinel_and_logs(
     snapshot_dir: Path,
     logs_dir: Path,
@@ -435,12 +500,13 @@ def update_economy_sentinel_and_logs(
     stacking_data: Optional[Dict[str, Any]] = None,
     decision_changelog: Optional[Dict[str, Any]] = None,
     trigger_source: str = "manual_sync",
+    buildings_data: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Snapshot economy/stacking mechanics, diff against previous snapshot, and write persistent logs/."""
     snapshot_dir.mkdir(parents=True, exist_ok=True)
     logs_dir.mkdir(parents=True, exist_ok=True)
 
-    safe_ver = "".join(c if c.isalnum() or c in "._-" else "_" for c in game_version).strip("_") or "unknown"
+    safe_ver = _version_tag(game_version)
     curr_snap = extract_economy_snapshot(game_dir, game_version, stacking_data=stacking_data)
 
     existing = sorted(snapshot_dir.glob("economy_snapshot_*.json"), key=lambda p: p.stat().st_mtime)
@@ -472,6 +538,7 @@ def update_economy_sentinel_and_logs(
         "skill_tax_and_control",
         "bounty_regions",
         "district_buildings",
+        "skill_rules",
         "stacking",
     )
     diffs: Dict[str, Dict[str, List[Tuple[str, Any, Any]]]] = {}
@@ -497,6 +564,18 @@ def update_economy_sentinel_and_logs(
     now_local = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     ts_tag = datetime.now().strftime("%Y%m%d_%H%M%S")
 
+    tier_count = 0
+    tier_file = f"building_changes_{ts_tag}_{safe_ver}.md"
+    if buildings_data is not None:
+        current = _building_tiers(buildings_data)
+        previous_path = snapshot_dir / f"building_tiers_{_version_tag(prev_ver or '')}.json"
+        if prev_ver and previous_path.exists():
+            previous = json.loads(previous_path.read_text(encoding="utf-8"))
+            tier_count = _tier_report(previous, current, logs_dir / tier_file, prev_ver, game_version)
+        (snapshot_dir / f"building_tiers_{safe_ver}.json").write_text(
+            json.dumps(current, ensure_ascii=False), encoding="utf-8"
+        )
+
     # Build human & AI readable Markdown report
     lines: List[str] = [
         f"# CK3 本地 Wiki 更新与平衡性 Diff 日志",
@@ -508,6 +587,9 @@ def update_economy_sentinel_and_logs(
         f"- **经济 / 贸易 / 食物核心参数变更**：**`{economy_changed_count}`** 项",
         f"- **构筑叠加图鉴 (`stacking.json`) 变更**：**`{stacking_changed_count}`** 项",
     ]
+
+    if tier_count:
+        lines.append(f"- [建筑逐级对照]({tier_file}) 共 {tier_count} 个等级的门槛、造价或效果文本变化，含与核心参数重叠的条目。")
 
     if decision_changelog and not decision_changelog.get("is_initial_baseline"):
         dd = decision_changelog.get("decisions", {})
@@ -528,14 +610,14 @@ def update_economy_sentinel_and_logs(
             f"- 追踪核心 defines：`{len(curr_snap['defines'])}` 项 | 核心脚本数值：`{len(curr_snap['script_values'])}` 项",
             f"- 追踪地形经济修正：`{len(curr_snap['terrains'])}` 种 | 构筑叠加图鉴条目：`{len(curr_snap['stacking'])}` 条",
         ])
-    elif economy_changed_count == 0 and stacking_changed_count == 0:
+    elif economy_changed_count == 0 and stacking_changed_count == 0 and not tier_count:
         lines.extend([
-            "> **结论：核心经济 / 贸易 / 食物 / 地形数值与构筑叠加图鉴均无变化，攻略考据文档与种田分析 Skill 无需修改。**",
+            "> 已跟踪的经济参数与图鉴条目无变化。未覆盖的建造条件、供货分支等仍需按需核对。",
         ])
     else:
-        need_skill_sync = economy_changed_count > 0
         lines.extend([
-            f"> **同步建议**：{'检测到经济/供需/食物核心参数发生变动，建议把本文件发给 AI 同步更新 `docs/03-ck3-121-贸易供需与经济机制源码考据.md` 与 `local_skills/ck3-tall-analyzer/SKILL.md`！' if need_skill_sync else '仅构筑叠加图鉴有变动（图鉴本身已自动更新），考据文档与种田 Skill 的供需数值无需改动。'}",
+            "> 请对照变化复核经济考据和种田 Skill。图鉴增删也可能来自解析器覆盖范围的变化。",
+            "> 建筑数据按脚本分支汇总。need_tax_max 和 need_mult_max 可能包含互斥的文化或礼仪条件，实际收益请按适用分支计算。",
             "",
         ])
         sec_labels = {
@@ -547,8 +629,9 @@ def update_economy_sentinel_and_logs(
             "terrains": "六、地形特产倍率与食物加成变更",
             "skill_tax_and_control": "七、五大属性税种倍率与控制力档位变更",
             "bounty_regions": "八、物产丰饶区与永久地区修正变更",
-            "district_buildings": "九、常规/资源区划满级建筑税收与倍率变更",
-            "stacking": "十、构筑叠加图鉴条目变更（图鉴已自动重算）",
+            "district_buildings": "九、常规与资源区划重点建筑变更",
+            "skill_rules": "十、低等级建筑与共和封臣税规则变更",
+            "stacking": "十一、构筑叠加图鉴条目变更（图鉴已自动重算）",
         }
         for sec in sections:
             df = diffs.get(sec, {})
@@ -584,7 +667,7 @@ def update_economy_sentinel_and_logs(
 
     # Archive timestamped log whenever it's a version change, initial baseline, manual sync, or has diffs
     archived_name = None
-    if is_baseline or prev_ver != game_version or economy_changed_count > 0 or stacking_changed_count > 0 or trigger_source != "startup_auto_check":
+    if tier_count or is_baseline or prev_ver != game_version or economy_changed_count > 0 or stacking_changed_count > 0 or trigger_source != "startup_auto_check":
         archived_name = f"sync_{ts_tag}_{safe_ver}.md"
         (logs_dir / archived_name).write_text(report_md, encoding="utf-8")
 
@@ -597,6 +680,7 @@ def update_economy_sentinel_and_logs(
         "is_baseline": is_baseline,
         "economy_changes": economy_changed_count,
         "stacking_changes": stacking_changed_count,
+        "building_tier_changes": tier_count,
         "log_file": archived_name or latest_path.name,
     }
     with open(logs_dir / "sync_history.jsonl", "a", encoding="utf-8") as f:
@@ -605,6 +689,7 @@ def update_economy_sentinel_and_logs(
     return {
         "economy_changes": economy_changed_count,
         "stacking_changes": stacking_changed_count,
+        "building_tier_changes": tier_count,
         "is_baseline": is_baseline,
         "previous_version": prev_ver,
         "latest_report": str(latest_path),

@@ -7,8 +7,7 @@ Reads local Crusader Kings III game files directly (zero guesswork):
   - Starting holdings, province_size, prosperity, culture, rite, special slots (history + game_start.txt)
   - Permanent regional county/province modifiers (game_start.txt + map_data/geographical_regions/* + common/modifiers)
   - Entrepot hubs, roads, winter climate, natural disaster flood regions, holy sites
-  - Potential trade goods & exact combinatorial optimization of 1-per-county primary Resource Districts
-    to maximize Basic (8) & Total (20) trade need categories and detect conflicts ("互卡").
+  - Historical facts only (--start), or candidate district allocations and tradeoffs
 """
 
 import argparse
@@ -24,7 +23,8 @@ from PIL import Image, ImageChops
 
 DEFAULT_GAME_DIR = Path(r"C:\Program Files (x86)\Steam\steamapps\common\Crusader Kings III\game")
 CACHE_DIR = Path(__file__).resolve().parent / ".cache"
-CACHE_SCHEMA_VERSION = "v3"
+CACHE_SCHEMA_VERSION = "v4"  # Static culture summaries are stored in the world cache.
+WIKI_DATA = (Path(__file__).resolve().parent / "../../../frontend/public/data").resolve()
 
 PRESET_DATES = {
     "867": (867, 1, 1),
@@ -64,20 +64,8 @@ NON_BASIC_HIGH_VALUE_CATEGORIES = [
     "trade_category_medicaments",
 ]
 
-# Goods that non-capital barony Villages (farming_fields / communal_plantations / meadowlands_pastures / communal_woodland / pit_mining)
-# can harvest via province_potential_trade_good_modifier at Lv5 (amount per barony)
-VILLAGE_FREERIDE_OUTPUT_LV5 = {
-    "trade_good_grain": 75, "trade_good_millet": 75, "trade_good_rice": 75,
-    "trade_good_cotton": 75, "trade_good_hemp": 75, "trade_good_flax": 75,
-    "trade_good_sugar": 75, "trade_good_spices": 75, "trade_good_fruit": 75,
-    "trade_good_wine": 75, "trade_good_incense": 75, "trade_good_tea": 75,
-    "trade_good_cattle": 75, "trade_good_wool": 75, "trade_good_horses": 75,
-    "trade_good_wood": 75, "trade_good_honey": 75, "trade_good_stone": 75,
-    "trade_good_salt": 50, "trade_good_alum": 50,
-    "trade_good_iron": 25, "trade_good_copper": 25,
-    "trade_good_gold": 10, "trade_good_silver": 10, "trade_good_gems": 10, "trade_good_jade": 10,
-    "trade_good_furs": 30,
-}
+SETTLED_HOLDINGS = {"castle_holding", "city_holding", "church_holding", "temple_citadel_holding"}
+FOOD_CATEGORIES = {"trade_category_cereals", "trade_category_meat"}
 
 RARE_HIGH_VALUE_GOODS = {
     "trade_good_cotton", "trade_good_silk", "trade_good_spices", "trade_good_gold",
@@ -1004,14 +992,17 @@ def resolve_religion_filter(religion_arg, faith_arg, rel_hier, loc):
     return label, match_faith
 
 
+def read_game_version(game_dir: Path) -> str:
+    launcher = game_dir.parent / "launcher" / "launcher-settings.json"
+    try:
+        data = json.loads(launcher.read_text(encoding="utf-8-sig"))
+        return str(data.get("rawVersion") or data.get("version") or "unknown")
+    except (OSError, ValueError, AttributeError):
+        return "unknown"
+
+
 def get_cache_key(game_dir: Path):
-    raw_ver = "unknown"
-    ls_path = game_dir.parent / "launcher" / "launcher-settings.json"
-    if ls_path.exists():
-        try:
-            raw_ver = json.loads(ls_path.read_text(encoding="utf-8-sig")).get("rawVersion", "unknown")
-        except Exception:
-            pass
+    raw_ver = read_game_version(game_dir)
     if raw_ver == "unknown":
         prov_png = game_dir / "map_data" / "provinces.png"
         if prov_png.exists():
@@ -1099,7 +1090,7 @@ def build_duchy_graph(duchies, counties, baronies, prov_to_barony, full_adj):
     return {k: sorted(v) for k, v in d_adj.items()}
 
 
-def load_static_world(game_dir: Path, use_cache=True):
+def load_static_world(game_dir: Path, use_cache=True, *, write_cache=True):
     cache_key = get_cache_key(game_dir)
     cache_path = CACHE_DIR / f"static_{cache_key}.pkl"
     if use_cache and cache_path.exists():
@@ -1173,7 +1164,7 @@ def load_static_world(game_dir: Path, use_cache=True):
         "cult_info": cult_info,
         "culture_hist": culture_hist,
     }
-    if use_cache:
+    if use_cache and write_cache:
         try:
             CACHE_DIR.mkdir(parents=True, exist_ok=True)
             cleanup_stale_caches(cache_key)
@@ -1205,7 +1196,7 @@ def warm_all_caches(game_dir: Path):
     print(f"[Cache] Warm-up complete ({cache_key}).")
 
 
-def load_date_snapshot(game_dir: Path, world, start_date, use_cache=True):
+def load_date_snapshot(game_dir: Path, world, start_date, use_cache=True, *, write_cache=True):
     date_tag = f"{start_date[0]}_{start_date[1]}_{start_date[2]}"
     cache_path = CACHE_DIR / f"date_{world['cache_key']}_{date_tag}.pkl"
     if use_cache and cache_path.exists():
@@ -1220,7 +1211,7 @@ def load_date_snapshot(game_dir: Path, world, start_date, use_cache=True):
     prov_hist = load_province_history(game_dir, all_pids, start_date)
     title_hist = load_title_history(game_dir, all_titles, start_date)
     snap = {"prov_hist": prov_hist, "title_hist": title_hist}
-    if use_cache:
+    if use_cache and write_cache:
         try:
             CACHE_DIR.mkdir(parents=True, exist_ok=True)
             tmp_path = cache_path.with_suffix(".tmp")
@@ -1240,25 +1231,25 @@ TALL_ARCHETYPE_TRADITIONS = {
     "tradition_vegetarianism": "农业税+10%,平原繁荣+10%",
     "tradition_artisans": "行会+1槽,工匠税+15%",
     "tradition_seafaring": "港口+1槽",
-    "tradition_maritime_mercantilism": "港口跨时代超升,海事/商业税+10%,商路+3",
-    "tradition_monsoon_traders": "港口跨时代超升,海事税+15%,商路+4",
+    "tradition_maritime_mercantilism": "港口提前升级,海事/商业税+10%,运力+10%,航程+3",
+    "tradition_monsoon_traders": "港口提前升级,港口子建筑规模+10,海事税+15%,航程+4",
     "tradition_republican_legacy": "城市跨时代超升,工匠税+10%",
     "tradition_parochialism": "城市跨时代超升",
-    "tradition_fervent_temple_builders": "神殿/寺庙城堡跨时代超升",
+    "tradition_fervent_temple_builders": "神殿/寺庙城塞和宗教双区提前升级,两区造价+10%",
     "tradition_city_keepers": "住宅+1槽",
     "tradition_ep3_palace_politics": "贵族+1槽",
     "tradition_tgp_court_machinations": "贵族+1槽",
     "tradition_scholar_officials": "官僚+1槽",
     "tradition_astute_diplomats": "王城+1槽",
     "tradition_tgp_fortified_strongholds": "寺庙城堡+1槽",
-    "tradition_ancient_miners": "采矿税+10%",
-    "tradition_metal_craftsmanship": "采矿税+10%",
+    "tradition_ancient_miners": "当地采矿税+10%",
+    "tradition_metal_craftsmanship": "角色采矿税+10%,军队维护费+10%",
     "tradition_mountaineer_ruralism": "采矿税+10%,丘陵/山地繁荣+10%",
     "tradition_saharan_traders": "绿洲村庄+1槽,市场首府解锁车队驿站(+50规模)",
     "tradition_caravaneers": "市场首府解锁车队驿站(+50规模,商业税+25%)",
     "tradition_silk_road_traders": "绿洲住宅加槽,市场首府解锁车队驿站(+50规模,商业税+25%)",
-    "tradition_monastic_communities": "宗教社区+1槽,修道院超升,宗教税+10%",
-    "tradition_civic_religion": "⚠️非商共宗教流避坑(锁宗教区,宗教税-25%);行会加槽,民政税+10%",
+    "tradition_monastic_communities": "宗教社区+1槽,降低社区地产等级门槛,宗教税+10%",
+    "tradition_civic_religion": "行会+2槽,民政税+10%,宗教税-25%,宗教区限神殿/寺庙城塞或神权持有人",
     "tradition_warrior_monks": "神殿+1~4军事,宗教/神殿学校+军事勇武",
     "tradition_tgp_warrior_monks": "神殿+1~4军事(日本僧兵)",
     "tradition_sacred_mountains": "山地/沙漠山地宗教双区+1槽",
@@ -1294,13 +1285,13 @@ COURT_FINERY_PARAM_TO_GOOD = {
     "court_finery_textiles_demand": "trade_good_textiles",
 }
 
-# Economic & military regional heritage demands (bonus-only, no penalty if unfulfilled; all also add +0.5% market sell_price_mult)
+# Economic & military regional heritage demands; market price modifiers depend on the building.
 REGIONAL_HERITAGE_CORE_DEMANDS = {
     "saharan_gold_minting": "金→城/堡城镇民政税(最高+8%)",
     "silver_ingot_currency": "银→城/堡城镇民政税(最高+8%)",
     "fleet_timber_imports": "木→沿海城海事税(最高+0.4)",
     "fustian_weaving": "棉→城市工匠税+2%&纺织增产+3%/份",
-    "cloth_mordant_alum": "明矾→羊毛县城/村织工增产+3%/份",
+    "cloth_mordant_alum": "明矾→有羊毛潜力的城市或村庄织工增产+3%/份",
     "northern_salt_curing": "盐→渔区+10%产/海事税+2%&降鱼买价",
     "saharan_salt_reliance": "盐→部落/村庄税",
     "butter_tea_drinking": "茶→牧场/毛/牛增产&神殿虔诚",
@@ -1308,8 +1299,8 @@ REGIONAL_HERITAGE_CORE_DEMANDS = {
     "chinese_ceramics_barter": "陶瓷→万蒂兰/寺庙城堡税",
     "imported_war_horses": "马→城堡/军事区强化轻重骑(+3%/份)",
     "song_horse_shortage": "马→驻防地/军事区强化轻重骑(+3%/份)",
-    "hetaireia_guard": "丝+金→替换王城骑士厅皮革",
-    "steppe_border_trade": "丝+麦→游牧营地牧群增长",
+    "hetaireia_guard": "丝绸→替代王城骑士大厅皮革",
+    "steppe_border_trade": "游牧营地丝绸→封臣牧群贡献,麦→牧群获取",
 }
 
 # Prestige/piety regional heritage demands involving high-value goods (surfaced in --mode republic for extra demand/sell_price)
@@ -1327,7 +1318,7 @@ REGIONAL_HERITAGE_REPUBLIC_HIGH_DEMANDS = {
 def load_culture_trade_info(game_dir: Path, loc: dict):
     trad_mods = {}
     for p in (game_dir / "common" / "culture" / "traditions").glob("*.txt"):
-        txt = p.read_text(encoding="utf-8-sig", errors="ignore")
+        txt = re.sub(r"#.*", "", p.read_text(encoding="utf-8-sig", errors="ignore"))
         for m in re.finditer(r"^(tradition_[a-z0-9_]+)\s*=\s*\{(.*?)^\}", txt, re.M | re.S):
             tmods = re.findall(r"(trade_[a-z0-9_]+)\s*=\s*([^\s}]+)", m.group(2))
             if tmods:
@@ -1337,7 +1328,7 @@ def load_culture_trade_info(game_dir: Path, loc: dict):
     heritage_demands = {}
     hp = game_dir / "common" / "culture" / "pillars" / "00_heritage.txt"
     if hp.exists():
-        htxt = hp.read_text(encoding="utf-8-sig", errors="ignore")
+        htxt = re.sub(r"#.*", "", hp.read_text(encoding="utf-8-sig", errors="ignore"))
         for m in re.finditer(r"^(heritage_[a-z0-9_]+)\s*=\s*\{(.*?)^\}", htxt, re.M | re.S):
             hname, hbody = m.group(1), m.group(2)
             votive = [VOTIVE_PARAM_TO_GOOD[k] for k in VOTIVE_PARAM_TO_GOOD if re.search(rf"\b{k}\s*=\s*yes", hbody)]
@@ -1355,7 +1346,7 @@ def load_culture_trade_info(game_dir: Path, loc: dict):
 
     cult_info = {}
     for p in (game_dir / "common" / "culture" / "cultures").glob("*.txt"):
-        txt = p.read_text(encoding="utf-8-sig", errors="ignore")
+        txt = re.sub(r"#.*", "", p.read_text(encoding="utf-8-sig", errors="ignore"))
         for m in re.finditer(r"^([a-z0-9_]+)\s*=\s*\{(.*?)^\}", txt, re.M | re.S):
             cname, body = m.group(1), m.group(2)
             body_no_fallback = re.sub(r"\bfallback\s*=\s*tradition_[a-z0-9_]+", "", body)
@@ -1423,27 +1414,6 @@ def load_trade_system(game_dir: Path):
         live_basic_cats = sorted({good_to_cat[g] for g in basic_goods_live if g in good_to_cat})
         if live_basic_cats:
             BASIC_CATEGORIES[:] = live_basic_cats
-
-    # Dynamically sync VILLAGE_FREERIDE_OUTPUT_LV5 from 00_resource_building_values.txt
-    rbv_p = game_dir / "common" / "script_values" / "00_resource_building_values.txt"
-    if rbv_p.exists():
-        rbv_txt = rbv_p.read_text(encoding="utf-8-sig", errors="ignore")
-        rbv = {m.group(1): int(float(m.group(2))) for m in re.finditer(r"^([a-zA-Z0-9_]+)\s*=\s*([\d.]+)", rbv_txt, re.M)}
-        r5 = rbv.get("tier_5_rural_resource", 75)
-        m5 = rbv.get("mine_pit_mine_5", 50)
-        i5 = rbv.get("iron_mine_pit_mine_5", 25)
-        c5 = rbv.get("copper_mine_pit_mine_5", 25)
-        p5 = rbv.get("precious_mine_pit_mine_5", 10)
-        for g in ("trade_good_grain", "trade_good_millet", "trade_good_rice", "trade_good_cotton", "trade_good_hemp", "trade_good_flax",
-                  "trade_good_sugar", "trade_good_spices", "trade_good_fruit", "trade_good_wine", "trade_good_incense", "trade_good_tea",
-                  "trade_good_cattle", "trade_good_wool", "trade_good_horses", "trade_good_wood", "trade_good_honey", "trade_good_stone"):
-            VILLAGE_FREERIDE_OUTPUT_LV5[g] = r5
-        VILLAGE_FREERIDE_OUTPUT_LV5["trade_good_salt"] = m5
-        VILLAGE_FREERIDE_OUTPUT_LV5["trade_good_alum"] = m5
-        VILLAGE_FREERIDE_OUTPUT_LV5["trade_good_iron"] = i5
-        VILLAGE_FREERIDE_OUTPUT_LV5["trade_good_copper"] = c5
-        for g in ("trade_good_gold", "trade_good_silver", "trade_good_gems", "trade_good_jade"):
-            VILLAGE_FREERIDE_OUTPUT_LV5[g] = p5
 
     bldg_prod = collections.defaultdict(set)
     for p in list((game_dir / "common" / "buildings" / "resource_district_buildings").glob("*.txt")) + [game_dir / "common" / "buildings" / "regular_primary_buildings.txt"]:
@@ -1675,10 +1645,11 @@ def empire_core_opt_yield(o, has_special_mine, duchy_has_ports):
     return round(base + o["terrain_bonus"] * 0.25, 4)
 
 
-def optimize_duchy_market(duchy_counties_data, good_to_cat, good_price, start_year=1066, empire_core=False):
-    # Era-realistic sub-building tier for the opening generation (867=Lv1, 1066=Lv2, 1178+=Lv3)
+def optimize_duchy_market(duchy_counties_data, good_to_cat, good_price, start_year=1066, empire_core=False, village_outputs=None,
+                          food_rules=None):
+    # Illustrative upgrade tiers, not historical building levels.
     start_village_lv = 1 if start_year < 1000 else (2 if start_year < 1150 else 3)
-    start_village_scale = start_village_lv / 5.0
+    village_outputs = village_outputs or {}
     n = len(duchy_counties_data)
     opts_per_c = [cd["district_options"] for cd in duchy_counties_data]
 
@@ -1752,13 +1723,16 @@ def optimize_duchy_market(duchy_counties_data, good_to_cat, good_price, start_ye
 
         dfs_ec(0, 0.0, set(), set(), 0)
     else:
-        # Source-verified CK3 1.21 self-sufficient objective:
-        # 1. Maximize distinct Basic categories (8 is_basic, including 50/50 cereals+meat food)
-        # 2. Maximize distinct Non-basic Low-margin blind spots (4: comforts/fabrics/clothes/books; Distribution Routes CANNOT carry!)
-        # 3. Maximize distinct total need categories (20)
-        # 4. Always match special mine slots (gold/silver/salt mines)
-        # 5. Prefer distinct non-redundant goods, terrain-boosted single providers, and high-value exportables
-        best_score = (-1, -1, -1, -1, -1.0)
+        # Optional stress test: maximize gross demand covered, capping each side separately.
+        # Remaining ties use the normal category, mine and export heuristic.
+        demand = settled_food_demand(duchy_counties_data, food_rules) if food_rules else 0
+        yields = []
+        for county in duchy_counties_data:
+            active = food_rules and any(b["is_capital"] and b["holding"] in SETTLED_HOLDINGS
+                                        for b in county["baronies"])
+            yields.append(food_rules["output"] if active else {})
+        suffix_food = [(0, 0)] * (n + 1)
+        best_score = (-1,) * 7
 
         suffix_low = [set() for _ in range(n + 1)]
         suffix_basic = [set() for _ in range(n + 1)]
@@ -1776,37 +1750,39 @@ def optimize_duchy_market(duchy_counties_data, good_to_cat, good_price, start_ye
             suffix_basic[i] = sb
             suffix_all[i] = sa
             suffix_mines[i] = suffix_mines[i + 1] + (1 if special_mine_flags[i] else 0)
+            amounts = [yields[i].get(opt["district"], (0, 0)) for opt in opts_per_c[i]]
+            # Optimistic bound allows a county to produce both even if the districts compete.
+            suffix_food[i] = tuple(suffix_food[i + 1][j] + max((a[j] for a in amounts), default=0)
+                                   for j in (0, 1))
 
-        def dfs(idx, cur_low, cur_basic, cur_all, cur_mines, cur_goods, cur_val):
+        def dfs(idx, cur_low, cur_basic, cur_all, cur_mines, cur_goods, cur_val, grain, meat):
             nonlocal best_score, best_assign, nodes_visited
             nodes_visited += 1
             if nodes_visited > NODE_CAP:
                 return
             if idx == n:
-                sc = (len(cur_basic), len(cur_low), len(cur_all), cur_mines, round(cur_val, 4))
+                sc = (min(grain, demand) + min(meat, demand),
+                      len(cur_basic & FOOD_CATEGORIES), len(cur_basic), len(cur_low),
+                      len(cur_all), cur_mines, round(cur_val, 4))
                 if sc > best_score:
                     best_score = sc
                     best_assign = list(cur_assign)
                 return
 
-            max_b = len(cur_basic | suffix_basic[idx])
-            if max_b < best_score[0]:
+            possible_basic = cur_basic | suffix_basic[idx]
+            upper_bound = (
+                min(grain + suffix_food[idx][0], demand) + min(meat + suffix_food[idx][1], demand),
+                len(possible_basic & FOOD_CATEGORIES), len(possible_basic),
+                len(cur_low | suffix_low[idx]), len(cur_all | suffix_all[idx]),
+                cur_mines + suffix_mines[idx],
+            )
+            if upper_bound < best_score[:-1]:
                 return
-            if max_b == best_score[0]:
-                max_l = len(cur_low | suffix_low[idx])
-                if max_l < best_score[1]:
-                    return
-                if max_l == best_score[1]:
-                    max_a = len(cur_all | suffix_all[idx])
-                    if max_a < best_score[2]:
-                        return
-                    if max_a == best_score[2] and cur_mines + suffix_mines[idx] < best_score[3]:
-                        return
 
             opts = opts_per_c[idx]
             if not opts:
                 cur_assign[idx] = None
-                dfs(idx + 1, cur_low, cur_basic, cur_all, cur_mines, cur_goods, cur_val)
+                dfs(idx + 1, cur_low, cur_basic, cur_all, cur_mines, cur_goods, cur_val, grain, meat)
                 return
 
             has_special_mine = special_mine_flags[idx]
@@ -1824,6 +1800,9 @@ def optimize_duchy_market(duchy_counties_data, good_to_cat, good_price, start_ye
             scored_opts = sorted(
                 opts,
                 key=lambda o: (
+                    min(yields[idx].get(o["district"], (0, 0))[0], max(0, demand - grain))
+                    + min(yields[idx].get(o["district"], (0, 0))[1], max(0, demand - meat)),
+                    len((o["basic_cats"] - cur_basic) & FOOD_CATEGORIES),
                     1 if (has_special_mine and o["district"] == "mine_district") else 0,
                     len(o["basic_cats"] - cur_basic),
                     len(o["low_margin_cats"] - cur_low),
@@ -1834,6 +1813,7 @@ def optimize_duchy_market(duchy_counties_data, good_to_cat, good_price, start_ye
             )
             for opt in scored_opts:
                 cur_assign[idx] = opt
+                g, m = yields[idx].get(opt["district"], (0, 0))
                 mine_hit = 1 if (has_special_mine and opt["district"] == "mine_district") else 0
                 dfs(
                     idx + 1,
@@ -1843,24 +1823,22 @@ def optimize_duchy_market(duchy_counties_data, good_to_cat, good_price, start_ye
                     cur_mines + mine_hit,
                     cur_goods | set(opt["primary_goods"]),
                     cur_val + opt_val(opt),
+                    grain + g, meat + m,
                 )
 
-        dfs(0, set(), set(), set(), 0, set(), 0.0)
+        dfs(0, set(), set(), set(), 0, set(), 0.0, 0, 0)
 
     potential_basic = set()
     potential_low = set()
     potential_all = set()
     village_freeride_cats = set()
-    village_freeride_goods = collections.defaultdict(int)
     for cd in duchy_counties_data:
-        sub_baronies = max(0, cd["barony_count"] - 1)
+        sub_baronies = cd["settled_secondary_count"]
         for g in cd["potential_goods"]:
-            if sub_baronies > 0 and g in VILLAGE_FREERIDE_OUTPUT_LV5:
-                village_freeride_goods[g] += VILLAGE_FREERIDE_OUTPUT_LV5[g] * sub_baronies
+            if sub_baronies > 0 and g in village_outputs:
                 if g in good_to_cat:
                     village_freeride_cats.add(good_to_cat[g])
                 if g in ("trade_good_cattle", "trade_good_wool"):
-                    village_freeride_goods["trade_good_cheese"] += 30 * sub_baronies
                     village_freeride_cats.add("trade_category_comforts")
             if g in good_to_cat:
                 cat = good_to_cat[g]
@@ -1885,15 +1863,15 @@ def optimize_duchy_market(duchy_counties_data, good_to_cat, good_price, start_ye
         chosen_goods = set(chosen["primary_goods"]) if chosen else set()
         dropped_unique = [g for g in cd["potential_goods"] if g not in chosen_goods and len(good_providers[g]) == 1]
         if dropped_unique and chosen:
-            sub_b = max(0, cd["barony_count"] - 1)
+            sub_b = cd["settled_secondary_count"]
             freeride_notes = {
                 g: (
-                    max(1, int(round(VILLAGE_FREERIDE_OUTPUT_LV5[g] * start_village_scale))) * sub_b,
-                    VILLAGE_FREERIDE_OUTPUT_LV5[g] * sub_b,
+                    village_outputs[g][start_village_lv] * sub_b,
+                    village_outputs[g][5] * sub_b,
                     start_village_lv,
                 )
                 for g in dropped_unique
-                if sub_b > 0 and g in VILLAGE_FREERIDE_OUTPUT_LV5
+                if sub_b > 0 and {start_village_lv, 5} <= village_outputs.get(g, {}).keys()
             }
             conflicts.append({
                 "county": cd["id"],
@@ -1913,25 +1891,28 @@ def optimize_duchy_market(duchy_counties_data, good_to_cat, good_price, start_ye
             covered_all |= opt["all_cats"]
 
     covered_high = covered_all & set(NON_BASIC_HIGH_VALUE_CATEGORIES)
-    # Food 50/50 check (primary assignment + village freeride awareness)
-    has_cereals_main = "trade_category_cereals" in covered_basic
-    has_meat_main = "trade_category_meat" in covered_basic
-    has_cereals_any = has_cereals_main or ("trade_category_cereals" in village_freeride_cats)
-    has_meat_any = has_meat_main or ("trade_category_meat" in village_freeride_cats) or ("trade_good_cattle" in village_freeride_goods)
-    if has_cereals_main and has_meat_main:
-        food_status = "主区双全(谷+肉鱼)"
-    elif has_cereals_any and has_meat_any:
-        miss_m = "肉鱼靠村庄/屠宰" if not has_meat_main else "谷物靠村庄"
-        food_status = f"双全({miss_m})"
-    elif has_cereals_any:
-        food_status = "缺肉鱼!(50%食物断档)"
-    elif has_meat_any:
-        food_status = "缺谷物!(50%食物断档)"
+    primary_cats = {good_to_cat.get(g) for opt in best_assign if opt for g in opt["primary_goods"]}
+    # Village cattle produce livestock and cheese. Meat requires a separate conversion.
+    possible = covered_basic | village_freeride_cats
+    if "trade_good_cattle" in village_outputs and any(
+        cd["settled_secondary_count"] and "trade_good_cattle" in cd["potential_goods"]
+        for cd in duchy_counties_data
+    ):
+        possible.add("trade_category_meat")
+    if FOOD_CATEGORIES <= primary_cats:
+        food_status = "主区可产谷和肉鱼"
+    elif FOOD_CATEGORIES <= possible:
+        food_status = "谷和肉鱼需加工或改建村庄补齐"
     else:
-        food_status = "谷+肉鱼双缺!"
+        missing = [label for cat, label in (("trade_category_cereals", "谷"), ("trade_category_meat", "肉鱼"))
+                   if cat not in possible]
+        food_status = "本方案缺" + "和".join(missing) + "来源"
 
     return {
-        "food_status": food_status,
+        "food_status": food_status + ("（主产量见明细）" if food_rules else "（未核数量）"),
+        "food_pair_primary": FOOD_CATEGORIES <= primary_cats,
+        "food_pair_possible": FOOD_CATEGORIES <= possible,
+        "search_truncated": nodes_visited > NODE_CAP,
         "best_low_margin_count": len(covered_low),
         "missing_low_margin_cats": [c for c in NON_BASIC_LOW_MARGIN_CATEGORIES if c not in covered_low],
         "village_covered_low_margin": sorted((village_freeride_cats & set(NON_BASIC_LOW_MARGIN_CATEGORIES)) - covered_low),
@@ -2123,7 +2104,7 @@ def score_duchy_for_sort(r, sort_by, cult_info):
         special_mines = len(r.get("special_mine_slots", []))
         precious_counties = sum(1 for c in r["counties"] if set(c["potential_goods"]) & MINE_PRECIOUS_GOODS)
         mine_counties = r.get("mine_counties_count", 0)
-        food_ok = 1 if "缺" not in mo["food_status"] else 0
+        food_ok = int(mo["food_pair_possible"])
         return (
             special_mines,
             precious_counties,
@@ -2144,7 +2125,8 @@ def score_duchy_for_sort(r, sort_by, cult_info):
             + bp["total_max_sub_cities"] * 0.4
             + bp["siphon_cities_per_domain"] * 3.0
             + food_ok * 2.5
-            + lux_ok * 1.5
+            # Local luxuries matter in proportion to the actual full-supply bonus.
+            + lux_ok * bp["chamber_baron_tax_mult_lv5"] * 2
             + comfort_ok * 1.0
             - r["disaster_counties"] * 0.5
         )
@@ -2152,7 +2134,7 @@ def score_duchy_for_sort(r, sort_by, cult_info):
     if sort_by == "republic":
         rp = r["republic_profile"]
         has_port = 1 if r["port_ok_with_move"] > 0 else 0
-        food_ok = 1 if rp["food_self_sufficient"] else 0
+        food_ok = int(rp["food_pair_possible"])
         score = (
             has_port * 25.0
             + r["entrepot_count"] * 12.0
@@ -2168,7 +2150,7 @@ def score_duchy_for_sort(r, sort_by, cult_info):
     if sort_by == "religious":
         has_gold = 1 if any("trade_good_gold" in c["potential_goods"] for c in r["counties"]) else 0
         votive_cnt = len({g for c in r["counties"] for g in c["potential_goods"] if g in VOTIVE_GOODS})
-        food_ok = 1 if "缺" not in mo["food_status"] else 0
+        food_ok = int(mo["food_pair_possible"])
         # Slight penalty if local culture has tradition_civic_religion (-25% religious tax & locks religious community district)
         civic_pen = 0.0
         local_cults = {c["culture"] for c in r["counties"] if c.get("culture")}
@@ -2193,7 +2175,7 @@ def score_duchy_for_sort(r, sort_by, cult_info):
         )
         return (round(score, 4), r["holy_site_count"], r["total_baronies"])
     # Default: "feudal"
-    food_pts = 10.0 if mo["food_status"].startswith("主区双全") else (7.0 if "缺" not in mo["food_status"] else 0.0)
+    food_pts = 10.0 if mo["food_pair_primary"] else (7.0 if mo["food_pair_possible"] else 0.0)
     low_eff = mo["best_low_margin_count"] + 0.5 * len(mo["village_covered_low_margin"])
     size_pts = min(r["total_baronies"], 30) * 0.65 + min(r["core_avg_baronies"], 6.0) * 2.5
     port_pts = min(r["port_ok_with_move"], 5) * 1.5 + min(r["port_ok_capitals"], 5) * 0.8
@@ -2215,9 +2197,42 @@ def score_duchy_for_sort(r, sort_by, cult_info):
     return (round(score, 4), mo["best_low_margin_count"], mo["best_basic_count"], r["total_baronies"])
 
 
-def run_analysis(game_dir: Path, selected_duchies, start_date, port_mode="all", include_neighbors=False, mode="feudal", sort_by=None, empire_core=False, world=None, use_cache=True, religion_match_fn=None):
+def load_chamber_rules(game_dir: Path):
+    """Read the two independent supply bonuses once per baron analysis."""
+    common = game_dir / "common"
+    buildings = common / "buildings/regular_district_buildings/00_manor_houses_district_buildings.txt"
+    values = common / "script_values/00_resource_building_values.txt"
+
+    def field(block, key, default=None):
+        return next((v for k, op, v in block if k == key and op == "="), default)
+
+    try:
+        amounts = parse_file(values)
+        chamber = field(parse_file(buildings), "manor_chamber_blocks_5", [])
+        needs = {field(v, "trade_good_category"): v for k, _, v in chamber if k == "trade_good_need"}
+        luxury = needs["trade_category_luxury_consumption"]
+        wood = needs["trade_category_carpentry_supplies"]
+
+        def fills(need):
+            return int(field(need, "can_be_filled_multiple_times", "1"))
+
+        def quantity(need):
+            amount = field(need, "amount")
+            return float(field(amounts, amount, amount)) * fills(need)
+
+        county = field(field(luxury, "modifiers", []), "county_modifier", [])
+        bonus = float(field(county, "baron_tax_contribution_mult")) * fills(luxury)
+        return quantity(luxury), quantity(wood), round(bonus, 6)
+    except (OSError, KeyError, TypeError, ValueError) as exc:
+        raise ValueError("无法解析家主厅 V 的供货或男爵税倍率，请核对当前版本的庄园建筑脚本") from exc
+
+
+def run_analysis(game_dir: Path, selected_duchies, start_date, port_mode="all", include_neighbors=False, mode="feudal", sort_by=None, empire_core=False, world=None, use_cache=True, religion_match_fn=None, food_rules=None, start_only=False, write_cache=True):
+    analyze_barons = mode == "baron" or sort_by == "baron"
+    if analyze_barons:
+        luxury_per_chamber, wood_per_chamber, chamber_bonus = load_chamber_rules(game_dir)
     if world is None:
-        world = load_static_world(game_dir, use_cache=use_cache)
+        world = load_static_world(game_dir, use_cache=use_cache, write_cache=write_cache)
     loc = world["loc"]
     empires = world["empires"]
     kingdoms = world["kingdoms"]
@@ -2243,6 +2258,7 @@ def run_analysis(game_dir: Path, selected_duchies, start_date, port_mode="all", 
     good_to_cat = world["good_to_cat"]
     good_price = world["good_price"]
     res_districts = world["res_districts"]
+    village_outputs = {} if start_only else load_village_outputs(game_dir)
     county_mods = world["county_mods"]
     mod_defs = world["mod_defs"]
     barony_gs_special = world["barony_gs_special"]
@@ -2275,9 +2291,16 @@ def run_analysis(game_dir: Path, selected_duchies, start_date, port_mode="all", 
         if extra_duchies:
             selected_duchies = list(selected_duchies) + extra_duchies
 
-    date_snap = load_date_snapshot(game_dir, world, start_date, use_cache=use_cache)
+    date_snap = load_date_snapshot(game_dir, world, start_date, use_cache=use_cache, write_cache=write_cache)
     prov_hist = date_snap["prov_hist"]
     title_hist = date_snap["title_hist"]
+    # Group recorded county holders by ID, not by de jure boundaries or liege.
+    higher_titles = collections.defaultdict(list)
+    if start_only:
+        for title, state in title_hist.items():
+            holder = state.get("holder")
+            if title.startswith(("k_", "d_")) and holder and holder != "0":
+                higher_titles[holder].append(title)
 
     results = []
     seen_cultures = set()
@@ -2332,7 +2355,10 @@ def run_analysis(game_dir: Path, selected_duchies, start_date, port_mode="all", 
                     dt = dd["type"]
                     if dt in dist_to_pb:
                         pb = dist_to_pb[dt]
-                        if not any(x["slot"] == dt and x["barony"] == b_id for x in special_slots):
+                        existing = next((s for s in special_slots if s["slot"] == dt and s["barony"] == b_id), None)
+                        if existing is not None:
+                            existing["built_level"] = dd["level"]
+                        else:
                             special_slots.append({
                                 "barony": b_id,
                                 "barony_zh": T(b_id, loc),
@@ -2370,6 +2396,7 @@ def run_analysis(game_dir: Path, selected_duchies, start_date, port_mode="all", 
                     "terrain_zh": T(ter, loc),
                     "holding": ph.get("holding", "none"),
                     "province_size": ph.get("province_size", 1),
+                    "districts": ph.get("districts", []),
                     "trade_post": ph.get("trade_post", False),
                     "entrepot_prov": pid in entrepot_provinces,
                     "is_coastal": b_coastal,
@@ -2384,7 +2411,7 @@ def run_analysis(game_dir: Path, selected_duchies, start_date, port_mode="all", 
                 seen_cultures.add(cap_ph["culture"])
             c_th = title_hist.get(c_id, {})
             c_goods = county_goods.get(c_id, [])
-            c_opts = get_county_district_options(c_goods, res_districts, good_to_cat, cap_ter_info)
+            c_opts = [] if start_only else get_county_district_options(c_goods, res_districts, good_to_cat, cap_ter_info)
 
             # Annotate potential goods with capital terrain production modifier (e.g., 亚麻(+50%))
             g_mults = cap_ter_info.get("good_prod_mult", {})
@@ -2418,7 +2445,8 @@ def run_analysis(game_dir: Path, selected_duchies, start_date, port_mode="all", 
             ) if religion_match_fn is not None else False
 
             # Sub-barony city urbanization potential (for --mode baron; respects CK3's 1-temple-before-2nd-city rule)
-            sub_cities = sum(1 for b in b_details if not b["is_capital"] and b["holding"] == "city_holding")
+            settled_subs = [b for b in b_details if not b["is_capital"] and b["holding"] in SETTLED_HOLDINGS]
+            sub_cities = sum(1 for b in settled_subs if b["holding"] == "city_holding")
             sub_empty = sum(1 for b in b_details if not b["is_capital"] and b["holding"] == "none")
             sub_locked = sum(1 for b in b_details if not b["is_capital"] and b["holding"] not in ("city_holding", "none"))
             has_temple_any = any(b["holding"] in ("church_holding", "temple_citadel_holding") for b in b_details)
@@ -2441,6 +2469,11 @@ def run_analysis(game_dir: Path, selected_duchies, start_date, port_mode="all", 
                 "zh": T(c_id, loc),
                 "is_duchy_capital": (d_info["capital"] == c_id),
                 "barony_count": len(c_info["baronies"]),
+                "baronies": b_details,
+                "settled_secondary_count": len(settled_subs),
+                "recorded_village_count": sum(
+                    any(d["type"] == "villages_district" for d in b["districts"]) for b in settled_subs
+                ),
                 "holdings": dict(holding_counts),
                 "fertility_cap": c_fert_cap,
                 "fertility_growth": c_fert_growth,
@@ -2472,6 +2505,7 @@ def run_analysis(game_dir: Path, selected_duchies, start_date, port_mode="all", 
                 "climate": climate.get(cap_pid, "no_winter"),
                 "winter_bias": winter_bias.get(cap_pid, 0.0),
                 "prosperity": c_th.get("prosperity", 0),
+                "holder_id": c_th.get("holder") if c_th.get("holder") != "0" else None,
                 "province_size": cap_ph.get("province_size", 1),
                 "culture": cap_ph.get("culture"),
                 "culture_zh": T(cap_ph.get("culture") or "", loc),
@@ -2490,8 +2524,17 @@ def run_analysis(game_dir: Path, selected_duchies, start_date, port_mode="all", 
         if religion_match_fn is not None and matched_rel_counties == 0 and matched_hs_count == 0:
             continue
 
+        if start_only:
+            for county in duchy_counties_data:
+                del county["district_options"]
+                county["holder_titles"] = sorted(higher_titles.get(county["holder_id"], ()))
+            results.append({"duchy_id": d_id, "duchy_zh": T(d_id, loc), "counties": duchy_counties_data})
+            continue
+
         use_empire_core = bool(empire_core or sort_by == "empire-core")
-        market_opt = optimize_duchy_market(duchy_counties_data, good_to_cat, good_price, start_year=start_date[0], empire_core=use_empire_core)
+        market_opt = optimize_duchy_market(duchy_counties_data, good_to_cat, good_price, start_year=start_date[0],
+                                           empire_core=use_empire_core, village_outputs=village_outputs,
+                                           food_rules=food_rules)
 
         neighbor_supply = {}
         for miss_cat in market_opt["missing_basic_cats"]:
@@ -2528,7 +2571,7 @@ def run_analysis(game_dir: Path, selected_duchies, start_date, port_mode="all", 
             cf["chosen_district_zh"] = T(cf["chosen_district"], loc)
             cf["chosen_primary_zh"] = [T(g, loc) for g in cf["chosen_primary"]]
             cf["dropped_unique_goods_zh"] = [
-                f"{T(g, loc)}(村庄Lv{cf['village_freeride_lv5'][g][2]}+{cf['village_freeride_lv5'][g][0]}/满级+{cf['village_freeride_lv5'][g][1]})"
+                f"{T(g, loc)}(已建副地产均改村庄后估算Lv{cf['village_freeride_lv5'][g][2]}+{cf['village_freeride_lv5'][g][0]}/满级+{cf['village_freeride_lv5'][g][1]})"
                 if g in cf.get("village_freeride_lv5", {}) else T(g, loc)
                 for g in cf["dropped_unique_goods"]
             ]
@@ -2618,19 +2661,19 @@ def run_analysis(game_dir: Path, selected_duchies, start_date, port_mode="all", 
             city_count = sum(c["holdings"].get("city_holding", 0) for c in duchy_counties_data)
 
             if total_baronies >= 18:
-                container_tier = "超大消费黑洞(18+男)"
+                container_tier = "超大市场(18+男)"
             elif total_baronies >= 12:
                 container_tier = "大消费市场(12~17男)"
             elif total_baronies >= 7:
                 container_tier = "中型市场(7~11男)"
             else:
-                container_tier = "迷你市场(<=6男,卖价/需求容器受限)"
+                container_tier = "小型市场(<=6男)"
 
-            food_ok = "缺" not in market_opt["food_status"]
             duchy_entry["republic_profile"] = {
                 "container_tier": container_tier,
                 "starting_cities": city_count,
-                "food_self_sufficient": food_ok,
+                "food_pair_possible": market_opt["food_pair_possible"],
+                "food_self_sufficient": None,  # Unknown without actual supply and demand.
                 "cheap_builders_present_zh": [T(g, loc) for g in cheap_present],
                 "cheap_builders_missing_zh": [T(g, loc) for g in cheap_missing],
                 "top12_clean_import_deficit_count": len(clean_top_deficits),
@@ -2640,9 +2683,8 @@ def run_analysis(game_dir: Path, selected_duchies, start_date, port_mode="all", 
                 "proc_high_cannibalize_zh": [f"{T(g, loc)}({good_price[g]:.3f})" for g in proc_cannibalize],
             }
 
-        if mode == "baron" or sort_by == "baron":
-            # Small-capital Manor (Lord's Chamber V: +75% baron_tax_contribution_mult, eats 25 luxury_consumption)
-            # siphoning urbanized sub-barony city_holdings (40% base tax -> 70%~100% cap)
+        if analyze_barons:
+            # Capacity estimates assume one fully supplied Chamber V per county.
             total_sub_cities_cap = sum(c["max_sub_cities"] for c in duchy_counties_data)
             total_sub_cities_now = sum(c["sub_cities"] for c in duchy_counties_data)
             total_sub_empty = sum(c["sub_empty"] for c in duchy_counties_data)
@@ -2658,16 +2700,16 @@ def run_analysis(game_dir: Path, selected_duchies, start_date, port_mode="all", 
             meat_counties = sum(1 for c in duchy_counties_data if any(g in ("trade_good_fish", "trade_good_cattle") for g in c["potential_goods"]))
             comfort_counties = sum(1 for c in duchy_counties_data if any(good_to_cat.get(g) == "trade_category_comforts" for g in c["potential_goods"]))
             lux_cons_local = sorted({T(g, loc) for c in duchy_counties_data for g in c["potential_goods"] if good_to_cat.get(g) == "trade_category_luxury_consumption"})
-            chamber_lux_need = len(c_list) * 25
+            chamber_lux_need = len(c_list) * luxury_per_chamber
 
             if cereal_counties == 0 or meat_counties == 0:
-                food_pressure = "⚠️单边断档(必靠配给)"
+                food_pressure = "本地原料不全，查进口与配给"
             elif food_each_lv9 > 700:
-                food_pressure = "极高(须多粮肉区+1~2条配给)"
+                food_pressure = "极高，核对外援运量"
             elif food_each_lv9 > 400:
-                food_pressure = "中高(须专配粮肉区/配给)"
+                food_pressure = "中高，核对专产区和配给"
             else:
-                food_pressure = "可控(本地可兜底)"
+                food_pressure = "仍需核对本地净产量"
 
             duchy_entry["baron_profile"] = {
                 "total_max_sub_cities": total_sub_cities_cap,
@@ -2682,6 +2724,8 @@ def run_analysis(game_dir: Path, selected_duchies, start_date, port_mode="all", 
                 "comfort_counties": comfort_counties,
                 "food_pressure": food_pressure,
                 "chamber_lux_need_lv5": chamber_lux_need,
+                "chamber_carpentry_need_lv5": len(c_list) * wood_per_chamber,
+                "chamber_baron_tax_mult_lv5": chamber_bonus,
                 "local_lux_cons_goods_zh": lux_cons_local,
             }
 
@@ -2759,6 +2803,335 @@ def run_analysis(game_dir: Path, selected_duchies, start_date, port_mode="all", 
     return results, cultures_summary
 
 
+def resource_values(game_dir):
+    path = game_dir / "common/script_values/00_resource_building_values.txt"
+    entries = {k: v for k, _, v in parse_file(path) if isinstance(v, str)}
+
+    def resolve(value):
+        seen = set()
+        while value in entries:
+            if value in seen:
+                raise ValueError(f"资源数值循环引用 {value}")
+            seen.add(value)
+            value = entries[value]
+        return int(value)
+    return resolve
+
+
+def load_village_outputs(game_dir):
+    """Only unconditional local potential lines in the five general village buildings."""
+    value = resource_values(game_dir)
+    path = game_dir / "common/buildings/regular_district_buildings/00_villages_district_buildings.txt"
+    lines = {"meadowlands_pastures", "farming_fields", "communal_plantations", "communal_woodland", "pit_mining"}
+    outputs = collections.defaultdict(dict)
+    for key, _, block in parse_file(path):
+        if not key or key.rpartition("_")[0] not in lines:
+            continue
+        tier = int(key.rpartition("_")[2])
+        for field, _, effect in block:
+            if field != "county_potential_trade_good_modifier":
+                continue
+            attrs = {k: v for k, _, v in effect}
+            good = attrs["trade_good"]
+            amount = attrs.get(good + "_production_add")
+            if amount is not None:
+                outputs[good][tier] = value(amount)
+    return dict(outputs)
+
+
+def load_food_rules(game_dir, tier):
+    """Standard diet, base production only. No holdings are built by this projection."""
+    common = game_dir / "common"
+    value = resource_values(game_dir)
+    district = {k: v for k, _, v in parse_file(common / "script_values/district_values.txt")}
+    amount = value("food_resource_need")
+    portion = int(district["holding_food_need_per_size_level_bonus"])
+    demand = {i: int(district[f"province_size_level_{i}_food_requirement"]) * amount / (2 * portion)
+              for i in range(11)}
+    levels = {i: {} for i in range(1, 11)}
+    for name in ("grain", "millet", "rice", "cattle", "fish"):
+        path = common / f"buildings/resource_district_buildings/{name}_district_buildings.txt"
+        buildings = {k: v for k, _, v in parse_file(path)}
+        good = "meat" if name == "cattle" else name
+        key = f"trade_good_{good}_production_add"
+        for level, output in levels.items():
+            block = buildings[f"{name}_resource_building_{level}"]
+            qty, = [value(v) for field, _, effect in block
+                    if field in ("province_modifier", "province_potential_trade_good_modifier", "province_rite_modifier",
+                                 "county_potential_trade_good_modifier")
+                    for k, _, v in effect if k == key]
+            output[name + "_district"] = (qty, 0) if name in ("grain", "millet", "rice") else (0, qty)
+    return {"tier": tier, "demand": demand, "output": levels[tier], "levels": levels}
+
+
+def settled_food_demand(counties, rules):
+    return sum(rules["demand"][b["province_size"]] for c in counties for b in c["baronies"]
+               if b["holding"] in SETTLED_HOLDINGS)
+
+
+def food_comparison(result, rules):
+    selected = {item["county"]: item["district"] for item in result["market_opt"]["assignment"]}
+    demand = settled_food_demand(result["counties"], rules)
+    grain = meat = history_grain = history_meat = 0
+    for county in result["counties"]:
+        for b in county["baronies"]:
+            if not b["is_capital"] or b["holding"] not in SETTLED_HOLDINGS:
+                continue
+            g, m = rules["output"].get(selected[county["id"]], (0, 0))
+            grain += g
+            meat += m
+            for d in b.get("districts", []):
+                hg, hm = rules["levels"].get(d["level"], {}).get(d["type"], (0, 0))
+                history_grain += hg
+                history_meat += hm
+    return {"tier": rules["tier"], "gross_each": demand, "grain": grain, "meat_fish": meat,
+            "history_grain": history_grain, "history_meat_fish": history_meat,
+            "grain_gap": max(0, demand - grain), "meat_fish_gap": max(0, demand - meat)}
+
+
+def load_control_rules(game_dir, tier):
+    """Read a like-for-like construction scenario, independent of the market cache."""
+    common = game_dir / "common"
+
+    def fields(items):
+        return {k: v for k, _, v in items}
+
+    values = {}
+    for filename in ("district_values", "regular_building_values"):
+        values.update(fields(parse_file(common / "script_values" / (filename + ".txt"))))
+
+    def number(v):
+        return int(values.get(v, v))
+
+    def province_control(items):
+        return number(fields(fields(items).get("province_modifier", [])).get("control_baseline_add", "0"))
+
+    buildings = {}
+    for path in ("regular_primary_buildings", "holding_buildings/00_castle_buildings",
+                 "regular_district_buildings/00_border_forts_district_buildings",
+                 "regular_district_buildings/00_walls_district_buildings",
+                 "regular_district_buildings/00_manor_houses_district_buildings"):
+        buildings.update(fields(parse_file(common / "buildings" / (path + ".txt"))))
+
+    sub = 5 if tier == 4 else tier
+
+    def package(*lines):
+        fixed = supplied = gold = 0
+        for prefix, level in lines:
+            for i in range(1, level + 1):
+                block = buildings[prefix + str(i)]
+                attrs = fields(block)
+                if number(attrs.get("district_level_requirement", "1")) > tier:
+                    raise ValueError(f"{prefix}{i} 需要更高区划等级，请复核游戏版本")
+                gold += number(attrs["cost_gold"])
+            # Upgrades replace the previous modifier. Only cost is cumulative.
+            fixed += province_control(block)
+            for key, _, need in block:
+                if key != "trade_good_need":
+                    continue
+                row = fields(need)
+                if "rite_parameter" in row:  # ordinary leather branch only
+                    continue
+                bonus = province_control(row.get("modifiers", []))
+                if bonus:
+                    supplied += bonus * number(row.get("can_be_filled_multiple_times", "1"))
+        return {"fixed": fixed, "full": fixed + supplied, "gold": gold}
+
+    defs = (common / "defines/00_defines.txt").read_text(encoding="utf-8-sig")
+    base = int(re.search(r"(?m)^\s*COUNTY_CONTROL_DEFAULT_BASELINE\s*=\s*(\d+)", defs)[1])
+    mods = fields(parse_file(common / "modifiers/00_basic_modifiers.txt"))
+    penalties = {i: number(fields(mods[f"province_size_level_{i}"]).get("control_baseline_add", "0"))
+                 for i in range(11)}
+    wall = [("pb_walls_0", tier), ("gatehouses_", sub)]
+    manor = [("pb_villages_0", 1), ("pb_manor_houses_0", tier), ("manor_chamber_blocks_", sub)]
+    if tier == 4:
+        manor.append(("manor_study_", sub))
+    return {
+        "tier": tier, "base": base, "size": penalties,
+        "castle": province_control(buildings[f"castle_0{tier}"]),
+        "gate": package(("pb_walls_0", tier), ("gatehouses_", 1)),
+        "wall": package(*wall, ("city_watch_", sub), *([("ceremony_office_", sub)] if tier >= 3 else [])),
+        "fort": package(("pb_villages_0", 1), ("pb_border_forts_0", tier),
+                        ("watchtowers_", sub), ("toll_gates_", sub)),
+        "manor": package(*manor),
+    }
+
+
+def control_comparison(county, target, rules):
+    """Compare mutually exclusive budgets against the same holding/size assumptions."""
+    sites = county["baronies"]
+    if not any(b["is_capital"] and b["holding"] in SETTLED_HOLDINGS for b in sites):
+        return None
+    subs = [b for b in sites if not b["is_capital"] and b["holding"] in SETTLED_HOLDINGS]
+    size = rules["size"]
+    base = rules["base"] + size[target] + sum(size[b["province_size"]] for b in subs)
+    base += rules["castle"] * sum(b["holding"] == "castle_holding" for b in sites)
+    packages = ["fort" if b["holding"] in ("castle_holding", "temple_citadel_holding") else "manor"
+                for b in subs if b["province_size"] >= 1]
+
+    def scenario(names):
+        fixed = base + sum(rules[name]["fixed"] for name in names)
+        full = base + sum(rules[name]["full"] for name in names)
+        return {"fixed": fixed, "full": full, "gap_to_50_fixed": max(0, 50 - fixed),
+                "gold": sum(rules[name]["gold"] for name in names)}
+
+    return {"target": target, "tier": rules["tier"], "base": base,
+            "forts": packages.count("fort"), "manors": packages.count("manor"),
+            "secondary_only": scenario(packages), "gate_only": scenario(["gate"]),
+            "wall_only": scenario(["wall"])}
+
+
+def format_control_comparison(plan):
+    if plan is None:
+        return "未按定居县建模"
+
+    def label(key):
+        item = plan[key]
+        return f"{item['fixed']}/{item['full']}（{item['gold']}金，断供差{item['gap_to_50_fixed']}）"
+
+    return (f"共同底数{plan['base']} | 墙配城楼 I {label('gate_only')} | 城墙全套 {label('wall_only')} | "
+            f"只改副地产（边堡{plan['forts']} 庄园{plan['manors']}）{label('secondary_only')}")
+
+
+def check_wiki_version(game_version, meta_path=None):
+    """The wiki is optional. Only warn when its local snapshot is present but unreliable."""
+    if meta_path is None:
+        meta_path = WIKI_DATA / "meta.json"
+    if not meta_path.is_file():
+        return
+    try:
+        wiki_version = json.loads(meta_path.read_text(encoding="utf-8-sig")).get("raw_version")
+    except (OSError, ValueError, AttributeError):
+        wiki_version = None
+    if not wiki_version or game_version == "unknown" or str(wiki_version) != game_version:
+        print(f"[WARN] 游戏 {game_version}，Wiki {wiki_version or '未知'}。引用 Wiki 前先核对版本。", file=sys.stderr)
+    return wiki_version
+
+
+def find_building_tiers(buildings, query):
+    """Exact IDs or local names, optionally with a :level suffix."""
+    name, sep, level = query.strip().partition(":")
+    name = name.casefold()
+    for b in buildings:
+        for tier in b["tiers"]:
+            if sep and str(tier["level"]) != level:
+                continue
+            by_line = name in (b["id"].casefold(), b["name_zh"].casefold(), (b.get("name_en") or "").casefold())
+            if name and ((by_line and (sep or tier["level"] == 1))
+                         or name in (tier["id"].casefold(), tier["name_zh"].casefold())):
+                yield b, tier
+
+
+def compact_script(value):
+    if not isinstance(value, list):
+        return value
+    return "{ " + " ".join(f"{k or ''}{op or ''}{compact_script(v)}" for k, op, v in value) + " }"
+
+
+def district_primary_aliases(game_dir, rows):
+    """Resolve wiki district labels to the scripted main building, excluding sub-buildings."""
+    primary = {}
+    for path in sorted((game_dir / "common" / "districts").glob("*.txt")):
+        for district, _, fields in parse_file(path):
+            if isinstance(fields, list):
+                for key, _, building in fields:
+                    if key == "primary_building" and isinstance(building, str):
+                        primary[building] = district
+
+    aliases = collections.defaultdict(set)
+    for row in rows:
+        building = row["id"]
+        if building not in primary:
+            continue
+        aliases[primary[building]].add(building)
+        for label in row.get("districts", []):
+            aliases[label].add(building)
+    return aliases
+
+
+def print_buildings(game_dir, data_dir, queries, districts=()):
+    rows = json.loads((data_dir / "buildings.json").read_text(encoding="utf-8-sig"))["buildings"]
+    for district in districts:
+        candidates = [b for b in rows if district in b["districts"]]
+        if not candidates:
+            options = sorted({d for b in rows for d in b["districts"] if district in d})
+            print(f"{district} 未匹配。相近区划 {'、'.join(options[:10]) or '无'}")
+            continue
+        print(f"{district} | Wiki 所列建筑和首级原价，未筛本局资格")
+        print("、".join(f"{b['name_zh']}({b['tiers'][0]['cost']})" for b in candidates if b["tiers"]))
+    sources = {}
+    aliases = None
+    for query in queries:
+        found = list(find_building_tiers(rows, query))
+        if not found:
+            name, sep, level = query.strip().partition(":")
+            if aliases is None:
+                aliases = district_primary_aliases(game_dir, rows)
+            for building_id in sorted(aliases.get(name, ())):
+                found.extend(find_building_tiers(rows, building_id + sep + level))
+        if not found:
+            matches = [b["name_zh"] for b in rows if query.partition(":")[0] in b["name_zh"]]
+            print(f"{query} 未精确匹配。相近名称 {'、'.join(matches[:10]) or '无'}")
+        for building, tier in found:
+            source = building["source_file"]
+            path = (game_dir / source).resolve()
+            if not path.is_relative_to(game_dir.resolve()) or not path.is_file():
+                print(f"{source} 不可用，跳过 {tier['id']}")
+                continue
+            if path not in sources:
+                sources[path] = {k: v for k, _, v in parse_file(path)}
+            block = sources[path].get(tier["id"])
+            if not block:
+                print(f"{tier['id']} 未在游戏文件中找到，需复核 Wiki")
+                continue
+            print(f"{tier['name_zh']} {tier['id']} | {tier['cost']} | {source}")
+            print("  " + " · ".join(tier["modifiers"]))
+            gates = [(k, v) for k, _, v in block if v and k in (
+                "construction_time", "district_level_requirement", "can_construct", "can_construct_potential",
+                "can_construct_showing_failures_only", "is_enabled")]
+            for k, _, v in block:
+                if k == "province_modifier":
+                    gates.extend((key, val) for key, _, val in v if key == "building_slots_for_host_district")
+            if gates:
+                print("  " + " ".join(f"{k}={compact_script(v)}" for k, v in gates))
+
+
+def history_districts(site, loc, detailed=True):
+    existing = []
+    for district in site["districts"]:
+        title = T(district["type"], loc)
+        buildings = "、".join(T(key, loc) for key in district["buildings"]) if detailed else ""
+        existing.append(f"{title}{district['level']}" + (f"({buildings})" if buildings else ""))
+    return "、".join(existing) or "未记录区划"
+
+
+def print_starting_county(county, loc, detailed):
+    sites = county["baronies"]
+    capital = next((b for b in sites if b["is_capital"]), None)
+    name = county["zh"] + ("[公首]" if county["is_duchy_capital"] else "")
+    port = "可港" if county["cap_port_ok"] else "无首府港"
+    goods = "、".join(county["potential_goods_zh"]) or "无"
+    title = T(capital["holding"], loc) if capital and capital["holding"] != "none" else "空地"
+    districts = history_districts(capital, loc, detailed) if capital else "未记录"
+    context = ""
+    if detailed:
+        owner = county.get("holder_id") or "未记录"
+        offices = "、".join(T(t, loc) + ("公国" if t.startswith("d_") else "王国")
+                          for t in county.get("holder_titles", []))
+        context = f" | 县主ID {owner}" + (f"（{offices}）" if offices else "")
+        context += f" | {county.get('culture_zh') or '文化未记录'}/{county.get('rite_zh') or '礼仪未记录'}"
+    print(f"{name} {county['id']} | {title} 规{county['province_size']} {county['capital_terrain_zh']} {port}{context} "
+          f"| 副地产已建{sum(not b['is_capital'] and b['holding'] != 'none' for b in sites)} 空{county['sub_empty']} "
+          f"| {districts} | 潜力 {goods}")
+    if detailed:
+        for b in sites:
+            if not b["is_capital"] and b["holding"] != "none":
+                print(f"  {b['zh']} {T(b['holding'], loc)} 规{b['province_size']} | {history_districts(b, loc)}")
+        for slot in county.get("special_slots", []):
+            if not slot.get("built_level"):
+                print(f"  {slot['barony_zh']} 特殊槽候选 {slot['slot_zh']}（未见已建等级）")
+
+
 def main():
     parser = argparse.ArgumentParser(description="CK3 1.21+ Tall-Play Territory & Duchy Market Analyzer")
     parser.add_argument("targets", nargs="*", help="Title IDs (e_*/k_*/d_*/c_*) or Chinese/English names (e.g. k_hungary 西西里)")
@@ -2775,13 +3148,27 @@ def main():
     parser.add_argument("--ports", choices=["all", "sea-only"], default="all", help="Port rule: all (sea+navigable river) or sea-only")
     parser.add_argument("--include-neighbors", action="store_true", help="Also include 1-hop neighboring duchies")
     parser.add_argument("--benchmark", action="store_true", help="Include d_sicily as S-tier benchmark reference")
-    parser.add_argument("--details", action="store_true", help="Print county-level breakdown & optimal resource plans")
+    parser.add_argument("--start", action="store_true",
+                        help="Show historical holdings and potentials only, without market optimization. Use c_* to narrow to counties and --details for sub-buildings.")
+    parser.add_argument("--details", action="store_true", help="Print county breakdown and candidate resource plans")
+    parser.add_argument("--food-tier", type=int, choices=range(1, 11), help="Compare proposed food district production at this tier with historical settled demand")
+    parser.add_argument("--control-target", type=int, choices=range(1, 11), help="Compare control budgets at this seat size")
+    parser.add_argument("--control-tier", type=int, choices=(2, 3, 4), default=3, help="Holding/district tier, IV uses V sub-buildings")
     parser.add_argument("--cultures", action="store_true", help="Print local culture trade tradition modifiers")
-    parser.add_argument("--warm-cache", action="store_true", help="Pre-build versioned static + 867/1066/1178 caches (exits immediately if up to date) and exit")
-    parser.add_argument("--no-cache", action="store_true", help="Bypass and do not write local versioned cache (.cache/)")
+    cache_options = parser.add_mutually_exclusive_group()
+    cache_options.add_argument("--warm-cache", action="store_true", help="Pre-build versioned static + 867/1066/1178 caches (exits immediately if up to date) and exit")
+    cache_options.add_argument("--no-cache", action="store_true", help="Bypass and do not write local versioned cache (.cache/)")
+    cache_options.add_argument("--read-only-cache", action="store_true",
+                               help="Use existing versioned caches. On a miss compute in memory without writing or cleaning cache files.")
     parser.add_argument("--json-out", help="Write full structured JSON output to this path")
     parser.add_argument("--game-dir", default=str(DEFAULT_GAME_DIR), help="Path to CK3 game/ directory")
+    parser.add_argument("--building", nargs="+", help="Look up wiki costs/effects and local game conditions by building ID, name or district name[:level] (main building), then exit")
+    parser.add_argument("--district", nargs="+", help="List first-tier building prices by wiki district name, optionally with --building")
     args = parser.parse_args()
+
+    if args.start and (args.food_tier or args.control_target or args.sort or args.empire_core
+                       or args.mode != "feudal" or args.cultures):
+        parser.error("--start 只查历史数据。使用模拟、评分、政体或文化分析时请去掉 --start。")
 
     game_dir = Path(args.game_dir)
     if not game_dir.exists():
@@ -2792,8 +3179,18 @@ def main():
         warm_all_caches(game_dir)
         return
 
+    game_version = read_game_version(game_dir)
+    wiki_version = check_wiki_version(game_version)
+    if args.building or args.district:
+        if args.targets or args.start or args.search or args.all or args.region:
+            parser.error("--district 和 --building 是单独查询，请与地名分析分开运行。")
+        if game_version == "unknown" or wiki_version != game_version or not (WIKI_DATA / "buildings.json").is_file():
+            parser.error("请先同步本地 Wiki 的建筑数据，或直接查询游戏脚本。")
+        print(f"CK3 {game_version} | Wiki 基础造价与本级总效果，游戏脚本条件另列。互斥分支分开看。")
+        print_buildings(game_dir, WIKI_DATA, args.building or [], args.district or [])
+        return
     use_cache = not args.no_cache
-    world = load_static_world(game_dir, use_cache=use_cache)
+    world = load_static_world(game_dir, use_cache=use_cache, write_cache=not args.read_only_cache)
     loc = world["loc"]
     empires = world["empires"]
     kingdoms = world["kingdoms"]
@@ -2846,6 +3243,7 @@ def main():
 
     start_date = parse_date_arg(args.date)
     use_empire_core = bool(args.empire_core or args.sort == "empire-core")
+    food_rules = load_food_rules(game_dir, args.food_tier) if args.food_tier else None
     results, cultures_summary = run_analysis(
         game_dir,
         selected_duchies,
@@ -2857,8 +3255,16 @@ def main():
         empire_core=use_empire_core,
         world=world,
         use_cache=use_cache,
+        write_cache=not args.read_only_cache,
         religion_match_fn=rel_match_fn,
+        food_rules=food_rules,
+        start_only=args.start,
     )
+
+    if (args.start and args.targets and not (args.all or args.region or args.include_neighbors or args.benchmark)
+            and all(t in counties for t in args.targets)):
+        for result in results:
+            result["counties"] = [c for c in result["counties"] if c["id"] in args.targets]
 
     total_scanned = len(results)
     if args.top is not None and args.top > 0:
@@ -2866,44 +3272,70 @@ def main():
         kept_cultures = {c["culture"] for r in results for c in r["counties"] if c.get("culture")}
         cultures_summary = {cid: ci for cid, ci in cultures_summary.items() if cid in kept_cultures}
 
+    if args.food_tier:
+        args.details = True
+        for result in results:
+            result["food_plan"] = food_comparison(result, food_rules)
+        print(f"食物情景 | 已建定居地产按剧本规模和普通饮食，候选定居县主产区统一 {args.food_tier} 级。")
+        print("帝国核心仍按经济权重选区。" if use_empire_core else "候选优先用主产填补两类需求，未计改建成本。")
+        print("仅对比基础主产量和总需求。未计自带食物、村庄、其他消耗、修正、进出口及饮食禁忌。")
+    if args.control_target:
+        args.details = True
+        rules = load_control_rules(game_dir, args.control_tier)
+        for result in results:
+            for county in result["counties"]:
+                county["control_plan"] = control_comparison(county, args.control_target, rules)
+        print(f"控制基线情景 | 县城规模{args.control_target}，地产和区划{args.control_tier}级（IV 配 V 子建），副地产沿用历史规模。")
+        print("断供/满供，差额以50为目标。三方案独立，从空区划起算，未计地产升级、拆迁、已有投入和折扣。")
+        print("假设可改建、槽位与革新满足。未计人物、教义、文化、民意、驻军、其他建筑及其扣控，须按面板补差。")
+
     if args.json_out:
         out_p = Path(args.json_out)
         out_p.parent.mkdir(parents=True, exist_ok=True)
-        out_p.write_text(json.dumps({"date": args.date, "mode": args.mode, "sort": args.sort, "religion_filter": rel_filter_label, "port_mode": args.ports, "duchies": results, "cultures": cultures_summary}, ensure_ascii=False, indent=2), encoding="utf-8")
+        out_p.write_text(json.dumps({"game_version": game_version, "date": args.date, "mode": "start" if args.start else args.mode, "sort": args.sort, "religion_filter": rel_filter_label, "port_mode": args.ports, "duchies": results, "cultures": cultures_summary}, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    if args.start:
+        print(f"CK3 {game_version} | {args.date} 剧本记录，潜力不代表产出")
+        for result in results:
+            print(f"[{result['duchy_zh']} {result['duchy_id']}]")
+            for county in result["counties"]:
+                print_starting_county(county, loc, args.details)
+        return
 
     sort_hdr = f" | Sort={args.sort}" if args.sort else ""
     rel_hdr = f" | Filter={rel_filter_label}" if rel_filter_label else ""
     top_hdr = f"/{total_scanned}" if (args.top is not None and args.top > 0 and len(results) < total_scanned) else ""
 
     if args.mode == "republic":
-        print(f"=== CK3 1.21 Merchant Republic Siting Summary | Date={args.date} | Ports={args.ports} | Duchies={len(results)}{top_hdr}{sort_hdr}{rel_hdr} ===")
+        print(f"=== CK3 {game_version} Merchant Republic Siting Summary | Date={args.date} | Ports={args.ports} | Duchies={len(results)}{top_hdr}{sort_hdr}{rel_hdr} ===")
         for r in results:
             mo = r["market_opt"]
             rp = r["republic_profile"]
-            food_tag = mo["food_status"] if rp["food_self_sufficient"] else f"⚠️{mo['food_status']}(无配给须占商路运力!)"
+            food_tag = mo["food_status"]
             b_miss = f"缺{rp['cheap_builders_missing_zh']}" if rp["cheap_builders_missing_zh"] else "木石全"
             print(
                 f"{r['duchy_zh']}({r['duchy_id']})[{r['kingdom_zh']}]: "
                 f"容器:{r['county_count']}伯/{r['total_baronies']}男[{rp['container_tier']},开局城{rp['starting_cities']}] | "
-                f"货栈(双套利):{r['entrepot_count']} | 港:{r['port_ok_capitals']}->{r['port_ok_with_move']}(海{r['coastal_capitals']}/河{r['river_capitals']}) | "
-                f"洪灾:{r['disaster_counties']} | 省运力自给:[食:{food_tag}; 建材:{b_miss}] | "
-                f"顶级高价净缺口:{rp['top12_clean_import_deficit_count']}/{rp['top12_total_count']} | "
-                f"本地高价内耗风险:原{len(rp['raw_high_cannibalize_zh'])}/加{len(rp['proc_high_cannibalize_zh'])}"
+                f"货栈候选县:{r['entrepot_count']} | 港:{r['port_ok_capitals']}->{r['port_ok_with_move']}(海{r['coastal_capitals']}/河{r['river_capitals']}) | "
+                f"洪灾:{r['disaster_counties']} | 本地潜力:[食:{food_tag}; 建材:{b_miss}] | "
+                f"高价品未见本地来源(需求待查):{rp['top12_clean_import_deficit_count']}/{rp['top12_total_count']} | "
+                f"高价品潜力:原料{len(rp['raw_high_cannibalize_zh'])}/加工{len(rp['proc_high_cannibalize_zh'])}"
             )
     elif args.mode == "baron":
-        print(f"=== CK3 1.21 Baron-Siphon (小吸大·家主厅) Siting Summary | Date={args.date} | Duchies={len(results)}{top_hdr}{sort_hdr}{rel_hdr} ===")
+        print(f"=== CK3 {game_version} Baron-Siphon (小吸大·家主厅) Siting Summary | Date={args.date} | Duchies={len(results)}{top_hdr}{sort_hdr}{rel_hdr} ===")
         for r in results:
             bp = r["baron_profile"]
-            lux_s = f"本地产{bp['local_lux_cons_goods_zh']}" if bp["local_lux_cons_goods_zh"] else "⚠️须外贸进香料/糖"
+            lux_s = f"本地潜力{bp['local_lux_cons_goods_zh']}" if bp["local_lux_cons_goods_zh"] else "未见糖或香料潜力,查市场供货"
             print(
                 f"{r['duchy_zh']}({r['duchy_id']})[{r['kingdom_zh']}]: "
-                f"{r['county_count']}伯/{r['total_baronies']}男 | 可吸副城上限:{bp['total_max_sub_cities']}座(均{bp['siphon_cities_per_domain']}/直辖,开局副城{bp['starting_sub_cities']}/空{bp['starting_sub_empty']}) | "
+                f"{r['county_count']}伯/{r['total_baronies']}男 | 副城容量估计:{bp['total_max_sub_cities']}座(均{bp['siphon_cities_per_domain']}/县,开局副城{bp['starting_sub_cities']}/空{bp['starting_sub_empty']}) | "
                 f"3+副城巨县:{len(bp['giant_counties_3plus_cities'])} | "
-                f"食50/50核爆(谷/肉各):Lv7需{bp['food_each_lv7']}/Lv9需{bp['food_each_lv9']}[{bp['food_pressure']}] | "
-                f"家主厅奢侈消费品:需{bp['chamber_lux_need_lv5']}({lux_s}) | 舒适品潜力县:{bp['comfort_counties']}/{r['county_count']}"
+                f"假设其余地产Lv2,谷物/肉鱼各需:副城Lv7为{bp['food_each_lv7']}/Lv9为{bp['food_each_lv9']}[{bp['food_pressure']}] | "
+                f"每县一座家主厅V合计需奢侈消费品{bp['chamber_lux_need_lv5']:g}({lux_s})、木工料{bp['chamber_carpentry_need_lv5']:g} | "
+                f"单座满供男爵税贡献倍率{bp['chamber_baron_tax_mult_lv5']:+.0%} | 舒适品潜力县:{bp['comfort_counties']}/{r['county_count']}"
             )
     elif args.mode == "nomad":
-        print(f"=== CK3 1.21 Nomad Pasture (游牧肥力/畜群) Siting Summary | Date={args.date} | Duchies={len(results)}{top_hdr}{sort_hdr}{rel_hdr} ===")
+        print(f"=== CK3 {game_version} Nomad Pasture (游牧肥力/畜群) Siting Summary | Date={args.date} | Duchies={len(results)}{top_hdr}{sort_hdr}{rel_hdr} ===")
         for r in results:
             np = r["nomad_profile"]
             start_tag = f"开局游牧{np['nomad_start_counties']}/{r['county_count']}" if np["nomad_start_counties"] else "全定居(需夷平/转游牧)"
@@ -2917,10 +3349,10 @@ def main():
             )
     else:
         ec_hdr = " | EmpireCore(改稻为桑)" if use_empire_core else ""
-        print(f"=== CK3 1.21 Tall-Play Summary | Date={args.date} | Ports={args.ports} | Duchies={len(results)}{top_hdr}{sort_hdr}{rel_hdr}{ec_hdr} ===")
+        print(f"=== CK3 {game_version} Tall-Play Summary | Date={args.date} | Ports={args.ports} | Duchies={len(results)}{top_hdr}{sort_hdr}{rel_hdr}{ec_hdr} ===")
         for r in results:
             mo = r["market_opt"]
-            v_note = f"+村补{mo['village_covered_low_margin_zh']}" if mo["village_covered_low_margin_zh"] else ""
+            v_note = f"+村庄潜力{mo['village_covered_low_margin_zh']}" if mo["village_covered_low_margin_zh"] else ""
             sort_tag = ""
             if args.sort == "mines":
                 m_slots = r.get("special_mine_slots", [])
@@ -2929,10 +3361,10 @@ def main():
                 sort_tag = f" | 寺男:{r['temple_barony_count']}"
             elif args.sort == "baron":
                 bp = r["baron_profile"]
-                sort_tag = f" | 副城上限:{bp['total_max_sub_cities']}(均{bp['siphon_cities_per_domain']}/直辖,3+巨县:{len(bp['giant_counties_3plus_cities'])})"
+                sort_tag = f" | 副城容量估计:{bp['total_max_sub_cities']}(均{bp['siphon_cities_per_domain']}/县,3+巨县:{len(bp['giant_counties_3plus_cities'])})"
             elif args.sort == "republic":
                 rp = r["republic_profile"]
-                sort_tag = f" | 商共高价缺口:{rp['top12_clean_import_deficit_count']}/{rp['top12_total_count']}[{rp['container_tier']}]"
+                sort_tag = f" | 高价品未见本地来源(需求待查):{rp['top12_clean_import_deficit_count']}/{rp['top12_total_count']}[{rp['container_tier']}]"
             elif args.sort == "nomad":
                 np = r["nomad_profile"]
                 sort_tag = f" | 肥力总:{int(np['total_fertility_cap'])}(均县{np['avg_county_fertility_cap']},月+{np['avg_county_fertility_growth']:.2f})"
@@ -2948,32 +3380,35 @@ def main():
                 f"{r['duchy_zh']}({r['duchy_id']})[{r['kingdom_zh']}]: "
                 f"{r['county_count']}伯/{r['total_baronies']}男(均{r['avg_baronies']}/去低均{r['core_avg_baronies']},可选共和:{r['suggested_republic_county']}) | "
                 f"港:{r['port_ok_capitals']}->{r['port_ok_with_move']}(海{r['coastal_capitals']}/河{r['river_capitals']}) | "
-                f"货栈:{r['entrepot_count']} | 特殊:{r['special_slot_count']} | 修正:{r['regional_modifier_count']} | "
+                f"货栈候选县:{r['entrepot_count']} | 特殊:{r['special_slot_count']} | 修正:{r['regional_modifier_count']} | "
                 f"圣地:{r['holy_site_count']} | 洪灾:{r['disaster_counties']} | "
                 f"食50/50:{mo['food_status']} | 可配给基础:{mo['best_basic_count']}/8 | "
                 f"非基础低价死角:{mo['best_low_margin_count']}/4{v_note}(缺{mo['missing_low_margin_cats_zh']}) | "
                 f"非基础高价:{mo['best_high_value_count']}/8 | 总:{mo['best_all_count']}/20{sort_tag}"
             )
 
+    if any(r["market_opt"]["search_truncated"] for r in results):
+        print("部分公国达到搜索上限，分配仅为候选。详见 JSON 的 search_truncated。")
+
     if args.details:
         for r in results:
             mo = r["market_opt"]
             if args.mode == "republic":
                 rp = r["republic_profile"]
-                print(f"\n>>> 【{r['duchy_zh']}】({r['duchy_id']}) [商共视角] 所属:{r['kingdom_zh']} | 首府:{r['capital_county_zh']} | 容器:{r['county_count']}伯/{r['total_baronies']}男({rp['container_tier']}) | 货栈:{r['entrepot_count']} | 邻接:{','.join(r['neighbor_duchies_zh'])}")
-                print(f"    省运力本地自给: 食50/50={mo['food_status']} | 低价建材有:{rp['cheap_builders_present_zh']} 缺:{rp['cheap_builders_missing_zh']}")
-                print(f"    顶级高价净进口缺口({rp['top12_clean_import_deficit_count']}/{rp['top12_total_count']},无内耗直接高卖): {rp['top12_clean_import_deficits_zh']}")
+                print(f"\n>>> 【{r['duchy_zh']}】({r['duchy_id']}) [商共视角] 所属:{r['kingdom_zh']} | 首府:{r['capital_county_zh']} | 容器:{r['county_count']}伯/{r['total_baronies']}男({rp['container_tier']}) | 货栈候选县:{r['entrepot_count']} | 邻接:{','.join(r['neighbor_duchies_zh'])}")
+                print(f"    本地潜力: 食50/50={mo['food_status']} | 低价建材有:{rp['cheap_builders_present_zh']} 缺:{rp['cheap_builders_missing_zh']}")
+                print(f"    高价品未见本地来源({rp['top12_clean_import_deficit_count']}/{rp['top12_total_count']},需查实际需求与运力): {rp['top12_clean_import_deficits_zh']}")
                 if rp["raw_high_cannibalize_zh"]:
-                    print(f"    ⚠️本地高价潜在特产(主消费市场若建主区会内耗自家进口差价): {rp['raw_high_cannibalize_zh']}")
+                    print(f"    高价原料潜力(未核实际产量): {rp['raw_high_cannibalize_zh']}")
                 if rp["proc_high_cannibalize_zh"]:
-                    print(f"    ⚠️高价加工副产(按封建方案建会内耗对应进口缺口,商共可跳过副产槽): {rp['proc_high_cannibalize_zh']}")
+                    print(f"    模拟方案的高价加工品(另查货栈进口需求): {rp['proc_high_cannibalize_zh']}")
             elif args.mode == "baron":
                 bp = r["baron_profile"]
-                lux_s = f"本地产{bp['local_lux_cons_goods_zh']}" if bp["local_lux_cons_goods_zh"] else "无本地产(须靠商路/货栈/共和封臣进香料或糖)"
+                lux_s = f"本地潜力{bp['local_lux_cons_goods_zh']}" if bp["local_lux_cons_goods_zh"] else "未见糖或香料潜力,查市场供货"
                 print(f"\n>>> 【{r['duchy_zh']}】({r['duchy_id']}) [小吸大·家主厅视角] 所属:{r['kingdom_zh']} | 首府:{r['capital_county_zh']} | 邻接:{','.join(r['neighbor_duchies_zh'])}")
-                print(f"    副城虹吸潜力: 共{bp['total_max_sub_cities']}座副城(均{bp['siphon_cities_per_domain']}/直辖) | 3+副城巨县:{bp['giant_counties_3plus_cities'] or '无'}")
-                print(f"    食物50/50核爆账: Lv7全副城需谷/肉各{bp['food_each_lv7']} | Lv9需各{bp['food_each_lv9']} ({bp['food_pressure']}; 谷潜力县{bp['cereal_counties']},肉鱼潜力县{bp['meat_counties']})")
-                print(f"    核心商品刚需: 家主厅V需奢侈消费品{bp['chamber_lux_need_lv5']}({lux_s}) | 娱乐大城舒适品潜力县:{bp['comfort_counties']}/{r['county_count']}")
+                print(f"    副城容量估计: 共{bp['total_max_sub_cities']}座副城(均{bp['siphon_cities_per_domain']}/县) | 3+副城巨县:{bp['giant_counties_3plus_cities'] or '无'}")
+                print(f"    假设其余地产Lv2: 副城Lv7需谷物/肉鱼各{bp['food_each_lv7']} | Lv9需各{bp['food_each_lv9']} ({bp['food_pressure']}; 谷潜力县{bp['cereal_counties']},肉鱼潜力县{bp['meat_counties']})")
+                print(f"    家主厅V每县一座: 奢侈消费品共{bp['chamber_lux_need_lv5']:g}({lux_s})，单座满供男爵税贡献倍率{bp['chamber_baron_tax_mult_lv5']:+.0%}；木工料共{bp['chamber_carpentry_need_lv5']:g}，另计民政税。实际容量另查政体和地产要求。")
                 if r["neighbor_supply_for_missing_basic"]:
                     print(f"    1跳邻补(配给路线候选): {r['neighbor_supply_for_missing_basic']}")
             elif args.mode == "nomad":
@@ -2982,7 +3417,7 @@ def main():
                 print(f"    牧场肥力总账: 总上限{int(np['total_fertility_cap'])}(均县{np['avg_county_fertility_cap']},最强:{np['best_county_zh']}) | 月增长总+{np['total_fertility_growth']:.2f}(均县+{np['avg_county_fertility_growth']:.2f})")
                 print(f"    高肥地形构成: T0(农田/草原/绿洲){np['t0_baronies']}男 + T1(平原/泛滥){np['t1_baronies']}男 / 共{r['total_baronies']}男 ({np['high_fert_ratio']:.0%}) | 开局游牧县:{np['nomad_start_counties']}/{r['county_count']}")
             else:
-                v_note = f" (村庄白嫖可补:{mo['village_covered_low_margin_zh']})" if mo["village_covered_low_margin_zh"] else ""
+                v_note = f" (改建村庄潜力:{mo['village_covered_low_margin_zh']})" if mo["village_covered_low_margin_zh"] else ""
                 ec_tag = " [帝国核心·改稻为桑(基础16货走配给)]" if use_empire_core else ""
                 print(f"\n>>> 【{r['duchy_zh']}】({r['duchy_id']}){ec_tag} 所属:{r['kingdom_zh']} | 首府:{r['capital_county_zh']} | 可选共和位:{r['suggested_republic_county']} | 邻接:{','.join(r['neighbor_duchies_zh'])}")
                 if use_empire_core:
@@ -2998,13 +3433,20 @@ def main():
                     print(f"    ⚠️港口亚麻缺口: 本公国无亚麻(船坞/码头必吃,麻/棉/毛不可替) | 最近亚麻产地: {nf_s}")
                 if mo["conflicts"]:
                     print(f"    互卡点: {[(x['county_zh'], '选:'+x['chosen_district_zh'], '弃独家:'+','.join(x['dropped_unique_goods_zh'])) for x in mo['conflicts']]}")
+            if args.food_tier:
+                food = r["food_plan"]
+                print(f"    定居地产谷、肉鱼各需 {food['gross_each']:g} | 历史主产 {food['history_grain']}/{food['history_meat_fish']} | "
+                      f"候选主产 {food['grain']}/{food['meat_fish']} | "
+                      f"单靠主产尚差谷 {food['grain_gap']:g}、肉鱼 {food['meat_fish_gap']:g}")
             amap = {a["county"]: a for a in mo["assignment"]}
             for c in r["counties"]:
                 a = amap[c["id"]]
                 spec = []
                 for s in c["special_slots"]:
+                    status = f"已建{s['built_level']}级" if s.get("built_level") else "槽位候选"
                     ms = format_special_mods(s.get("mods", {}))
-                    spec.append(f"{s['slot_zh']}@{s['barony_zh']}({ms})" if ms else f"{s['slot_zh']}@{s['barony_zh']}")
+                    effects = f"，首级参考 {ms}" if ms else ""
+                    spec.append(f"{s['slot_zh']}@{s['barony_zh']}({status}{effects})")
                 hs = [f"{h['zh']}({','.join(h['faiths'][:3])}|mods={h['mods']})" for h in c["holy_sites"]]
                 mods = [f"{m['zh']}({m['effects']})" for m in c["regional_modifiers"]]
                 if c["cap_coastal"] and c["cap_river"]:
@@ -3014,16 +3456,25 @@ def main():
                 elif c["cap_river"]:
                     port_s = "河港"
                 elif c["any_barony_port_ok"]:
-                    port_s = f"迁首府可港->{','.join(c['alt_port_baronies_zh'])}"
+                    port_s = f"候选港址，待核迁移权限->{','.join(c['alt_port_baronies_zh'])}"
                 else:
                     port_s = "无港"
                 dis = ",".join(c["disasters"]) if c["disasters"] else "-"
                 h_sum = format_holdings_summary(c.get("holdings", {}), c["barony_count"])
                 print(f"    - {c['zh']}({c['id']}){'[公首]' if c['is_duchy_capital'] else ''}: {c['barony_count']}男({h_sum}) | {c['capital_terrain_zh']} | {port_s} | 繁{c['prosperity']}/规{c['province_size']} | {c['culture_zh']}/{c['rite_zh']} | 路{c['road_count']} | 灾:{dis}")
+                print(f"      已建定居副地产 {c['settled_secondary_count']}，其中历史记录村庄 {c['recorded_village_count']}，空地 {c['sub_empty']}")
+                if args.control_target or args.food_tier:
+                    for site in c["baronies"]:
+                        if site["holding"] not in SETTLED_HOLDINGS:
+                            continue
+                        print(f"      {site['zh']} {T(site['holding'], loc)} 规{site['province_size']} | "
+                              + history_districts(site, loc))
+                if args.control_target:
+                    print("      " + format_control_comparison(c["control_plan"]))
                 if args.mode == "republic":
                     print(f"      潜力:{c['potential_goods_zh']} (参考封建自给方案:{a['district_zh']})")
                 elif args.mode == "baron":
-                    print(f"      ★小吸大副城槽: 最多{c['max_sub_cities']}座副城 (已建副城{c['sub_cities']}+空地{c['sub_empty']}, 占死堡/寺{c['sub_locked']}; 注:副城无港口区,首府留小庄园+家主厅V)")
+                    print(f"      副城容量估计: {c['max_sub_cities']}座副城 (已建副城{c['sub_cities']}+空地{c['sub_empty']}, 其他地产{c['sub_locked']}; 需核政体与建造资格)")
                     print(f"      潜力:{c['potential_goods_zh']} (参考主资源区:{a['district_zh']})")
                 elif args.mode == "nomad":
                     start_h = "游牧/牧民" if c["is_nomad_start"] else "定居(需夷平)"
@@ -3040,7 +3491,7 @@ def main():
                     print(f"      ★圣地: {hs}")
 
     if args.cultures and cultures_summary:
-        print("\n=== Local Cultures Trade Traditions ===")
+        print("\n=== 当地文化贸易传统（按脚本的扩展分支，实际启用内容另查） ===")
         for cid, ci in cultures_summary.items():
             if ci["trade_traditions"]:
                 print(f"  {ci['zh']}({cid}): {ci['trade_traditions']}")
@@ -3059,11 +3510,7 @@ def main():
             if reg_list:
                 parts.append(f"传承特色需求:{'; '.join(reg_list)}")
             if ci.get("tall_traditions"):
-                t_items = []
-                for k, v in ci["tall_traditions"].items():
-                    if args.mode == "republic" and "非商共宗教流避坑" in v:
-                        v = "✅商共优质(行会加槽造高价需求,民政税+10%;仅锁宗教区与宗教税-25%)"
-                    t_items.append(f"{k}({v})")
+                t_items = [f"{k}({v})" for k, v in ci["tall_traditions"].items()]
                 parts.append(f"区划/流派传统:{'; '.join(t_items)}")
             if parts:
                 era_s = f" | {args.date}:{ci['start_era_zh']}({ci['start_innov_count']}革新)" if ci.get("start_era_zh") else ""

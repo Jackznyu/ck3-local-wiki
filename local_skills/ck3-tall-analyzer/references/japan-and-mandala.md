@@ -31,9 +31,10 @@
 - **主地产与专属区划**：
   - `primary_holding = temple_citadel_holding`（寺庙城堡），`required_county_holdings = { temple_citadel_holding city_holding }`——**建满副城无需额外强占神殿槽！**
   - 拥有专属首府区划 **`mandala_district`**（9 条宗教/朝贡/威望/税收子建筑），且自带 **`government_extra_temple_district_building_slot`** 与 **`government_gets_theocratic_building_modifiers`**（同时吃满神殿区额外建筑槽与神权修正）。
+  - 1.21.2 的 `pb_mandala_04` 白板宗教月税 0.4，另需 20 铜才能补到 0.8。`devaraja_image_5` 的 0.5 宗教月税也依赖 25 铜。两者合计先预留 45 铜。
 
 ### 2. 选址铁律
 - **前期（直辖 2~4）**：只看 **1~2 块终极单县**（优先 5~6 男爵槽巨县 + 本地高价值/香料/糖/矿 + 宗教税基础）；用 `--sort tall-county` 一眼挑出区域最强首府县。
-- **中后期两条顶级出路**：
+- **中后期备选方案**
   1. **宗教税巅峰流**：首都神庙奇观（`+35%` 宗教税）+ 寺庙城堡自带 `mandala_district` + `temple_district` 额外槽位，叠加参考 `references/religious-and-theocracy.md`。
-  2. **曼荼罗「小吸大」超级变体**：借 `temple_citadel_holding` 免强占神殿槽的机制，在 6 男爵巨县（如爪哇马塔兰 `d_JAV_mataram` 等东南亚肥县）直辖小首府庄园家主厅 V，同时吸 **5 座城市男爵大城**（详见 `references/baron-siphon.md`）。
+  2. **副城方案**可在六男爵县预留最多五座副城。家主厅 V 需 25 奢侈消费品才有 +10% 男爵税贡献倍率，先比较粮食与控制力成本，详见 `references/baron-siphon.md`。

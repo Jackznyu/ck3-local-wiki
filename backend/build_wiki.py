@@ -255,6 +255,7 @@ def build_wiki(config_path: Path, trigger_source: str = "manual_sync") -> Dict[s
         game_dir=game_dir,
         game_version=version_display,
         stacking_data=stacking_data,
+        buildings_data=buildings_data,
         decision_changelog=changelog,
         trigger_source=trigger_source,
     )
